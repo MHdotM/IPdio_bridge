@@ -1,3 +1,5 @@
 __pycache__/
 *.pyc
 radio_state.json
+webradio_stations.json
+static/

@@ -8,7 +8,7 @@ Type=simple
 User=root
 Group=audio
 WorkingDirectory=/opt/abracadabra
-ExecStart=/opt/abracadabra/AbracaDABra/build/src/AbracaDABra --cli -d rtlsdr --bind 0.0.0.0 -p 8080 -c 5C --sid 0xE0D230
+ExecStart=/opt/abracadabra/AbracaDABra/build/src/AbracaDABra --cli -d rtlsdr --bandwidth 1900 --ppm=-4 --bind 127.0.0.1 -p 8080 -c 5C --sid 0xE0D230
 
 # Headless-Modus und GStreamer-Backend erzwingen
 Environment="HOME=/root"

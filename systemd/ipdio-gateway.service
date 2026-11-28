@@ -1,0 +1,17 @@
+[Unit]
+Description=dnt IPdio mini Hybrid Web-Gateway & Reverse Proxy (Port 80)
+After=network-online.target ipdio-bridge.service
+Wants=network-online.target ipdio-bridge.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/dab-radio
+ExecStart=/usr/bin/python3 /opt/dab-radio/ipdio_gateway.py
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

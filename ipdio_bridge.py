@@ -1,28 +1,38 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-dnt IPdio mini Frontpanel & S/PDIF Bridge für AbracaDABra auf Raspberry Pi 4
+dnt IPdio mini Hybrid Frontpanel & S/PDIF Bridge (DAB+ / Webradio / Standby RTL-TCP)
 - Kein Software-Lautstärkeregler: Audioausgabe via S/PDIF immer bit-perfekt 100%
 - 2x16 LCD (HD44780 4-Bit): Kontrast (Pin 3 V0) fest über R2 an GND;
   Backlight-Helligkeit (Pin 15 A) über Q19 (S8050 NPN) -> Q18 (S8550 PNP) an GPIO 12 (PWM0)
-- Dreh-Drück-Rad: Drehen = Senderliste durchblättern / Menüwert ändern, Druck = Auswählen
+- Dreh-Drück-Rad: Drehen = Senderliste durchblättern (DAB+ oder persönliche Webradio-Liste), Druck = Auswählen
 - Favoriten-Tasten I, II, III (|<<, >||, >>|):
+    * Getrennt pro Quelle (DAB+ und Webradio)
     * Kurzer Druck: Gespeicherten Favoriten abrufen (in WLAN-Key-Eingabe: Zeichen-Sprung)
     * Langer Druck (>= 1.2s): Aktuell gehörten Sender auf Taste speichern
-- Reply-Taste: Öffnet Display-Menü (1. Senderinfo, 2. Sendersuchlauf, 3. Helligkeit, 4. WLAN / WiFi)
-- Back-Taste: Zurück / Menü schließen (in WLAN-Key-Eingabe: Zeichen löschen)
-- Persistente Speicherung von Favoriten & Helligkeit in /opt/dab-radio/radio_state.json
+- Reply-Taste:
+    * Kurzer Druck: Display-Menü (1. Quelle DAB+/Webradio, Senderinfo, Suchlauf, Helligkeit, WLAN)
+    * Langer Druck (>= 1.2s): Schneller Quellenwechsel DAB+ <-> Webradio
+- Power-Taste / Web-UI Standby:
+    * Standby stoppt Audio, schaltet Backlight auf 0% aus und startet rtl-tcp-standby.service (Port 1234)
+    * Bei verbundenem SDR-Client zeigt das LCD (ohne Backlight!) dezent 'RTL-TCP AKTIV' + Client-IP
+    * Aufwecken stellt den zuletzt aktiven Modus & Sender wieder her
+- Lokaler Control-API-Server auf 127.0.0.1:8089 für ipdio_gateway.py (Port 80 Reverse Proxy)
 """
 
 import os
+import re
 import time
 import json
+import uuid
+import socket
 import logging
 import subprocess
 import threading
 import unicodedata
 import urllib.request
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import RPi.GPIO as GPIO
 
 # ==========================================
@@ -39,6 +49,10 @@ LCD_D7 = 10  # Pin 19
 # Display Backlight Treiberstufe Q19 (S8050) -> Q18 (S8550) via Hardware PWM0
 # PCB Pin 11 geht an R4 (15kOhm an +5V ausloeten! 2.2k-3.3k Vorwiderstand + 47k Pull-Down)
 PWM_PIN_BRIGHTNESS = 12  # Pin 32 -> PCB Pin 11 -> Basis Q19 (Hardware PWM0)
+
+# IR TSOP (dtoverlay=gpio-ir,gpio_pin=17):
+# PCB Pin 17 (TSOP OUT) -> RPi Pin 11 (GPIO 17); PCB Pin 18 (TSOP VCC) -> RPi Pin 1 (+3.3V)
+# Hinweis: 15kOhm Widerstand zwischen PCB Pin 17 & 18 (neben 10Ohm TSOP-Versorgung) entfernen!
 
 # Dreh-Drück-Rad (Encoder Phasen mit 10nF "103" gegen GND auf PCB entprellt)
 ENC_A   = 5   # Pin 29 <- PCB Pin 15
@@ -72,11 +86,70 @@ ALL_LOGICAL_KEYS = ["POWER", "BACK", "REPLY", "FAV1", "FAV2", "FAV3", "ENC_BTN"]
 
 ABRACADABRA_API_URL = "http://127.0.0.1:8080/api"
 ABRACADABRA_SERVICE = "abracadabra.service"
+RTL_TCP_SERVICE = "rtl-tcp-standby.service"
+RTL_TCP_PORT = 1234
 STATE_FILE = "/opt/dab-radio/radio_state.json"
+WEBRADIO_FILE = "/opt/dab-radio/webradio_stations.json"
+MPV_IPC_SOCKET = "/run/ipdio-mpv.sock"
+CONTROL_HTTP_HOST = "127.0.0.1"
+CONTROL_HTTP_PORT = 8089
 LONG_PRESS_SEC = 1.2
 WIFI_IFACE = "wlan0"
 ENC_STEPS_PER_DETENT = 4  # 4 Quadratur-Flanken = 1 Raste (Standard dnt IPdio mini Frontpanel)
 ENC_IDLE_RESET_SEC = 0.5  # Teil-Schritte nach Drehpause zuruecksetzen
+
+DEFAULT_WEBRADIO_STATIONS = [
+    {
+        "id": "dlf",
+        "name": "Deutschlandfunk",
+        "url": "https://st01.sslstream.dlf.de/dlf/01/high/aac/stream.aac",
+        "favicon": "https://www.deutschlandfunk.de/static/img/dlf/icons/apple-touch-icon-180x180.png",
+        "country": "DE",
+        "tags": "News, Kultur",
+        "codec": "AAC",
+        "bitrate": 128,
+    },
+    {
+        "id": "rp-flac",
+        "name": "Radio Paradise FLAC",
+        "url": "https://stream.radioparadise.com/flac",
+        "favicon": "https://radioparadise.com/apple-touch-icon.png",
+        "country": "US",
+        "tags": "Eclectic, Rock, HiFi",
+        "codec": "FLAC",
+        "bitrate": 900,
+    },
+    {
+        "id": "bytefm",
+        "name": "ByteFM",
+        "url": "https://bytefm.cast.addradio.de/bytefm/main/mid/stream",
+        "favicon": "https://www.byte.fm/apple-touch-icon.png",
+        "country": "DE",
+        "tags": "Indie, Alternative",
+        "codec": "MP3",
+        "bitrate": 128,
+    },
+    {
+        "id": "fip",
+        "name": "FIP Radio",
+        "url": "https://icecast.radiofrance.fr/fip-hifi.aac",
+        "favicon": "https://www.radiofrance.fr/s3/cruiser-production/2021/05/6e9b4f8c-46cc-4f87-9f88-c5878d1c2e2c/200x200_fip.png",
+        "country": "FR",
+        "tags": "Jazz, Soul, Eclectic",
+        "codec": "AAC",
+        "bitrate": 192,
+    },
+    {
+        "id": "fluxfm",
+        "name": "FluxFM Berlin",
+        "url": "https://streams.fluxfm.de/live/mp3-320/audio/",
+        "favicon": "https://www.fluxfm.de/favicon.ico",
+        "country": "DE",
+        "tags": "Indie, Electronic",
+        "codec": "MP3",
+        "bitrate": 320,
+    },
+]
 
 WIFI_KEY_TOKENS = (
     ["[OK]", "[<-]", "[CL]"]
@@ -216,10 +289,17 @@ class HD44780LCD:
         5: [0x01, 0x01, 0x03, 0x07, 0x0F, 0x1F, 0x1F, 0x00],  # Stufe 5 (5 Balken voll rechts hoch)
     }
 
+    WIFI_GLYPHS = {
+        0: [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x00],  # Offline (x)
+        1: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00],  # Schwach (<35%: Punkt)
+        2: [0x00, 0x00, 0x00, 0x04, 0x0A, 0x00, 0x04, 0x00],  # Mittel (35-69%: 1 Welle + Punkt)
+        3: [0x0E, 0x11, 0x00, 0x04, 0x0A, 0x00, 0x04, 0x00],  # Stark (>=70%: voller WLAN-Faecher)
+    }
+
     def _load_custom_characters(self):
         custom_chars = [
             [0x0A, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x00],  # 0: ä
-            self.SIGNAL_GLYPHS[5],                             # 1: Signal (dynamisch 1..5)
+            self.SIGNAL_GLYPHS[5],                             # 1: Signal (DAB Balken oder WLAN Faecher)
             [0x0A, 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x00],  # 2: Ä
             [0x0A, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 3: Ö
             [0x0A, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 4: Ü
@@ -231,17 +311,29 @@ class HD44780LCD:
         for char in custom_chars:
             for byte in char:
                 self.send_byte(byte, is_data=True)
-        self._signal_level = 5
+        self._signal_level = ("dab", 5)
         self.set_cursor(0, 0)
 
     def set_signal_level(self, level):
         lvl = max(1, min(5, int(level)))
-        if lvl == self._signal_level:
+        key = ("dab", lvl)
+        if key == self._signal_level:
             return
         self.send_byte(0x48)  # CGRAM Slot 1 (0x40 + 1*8)
         for byte in self.SIGNAL_GLYPHS[lvl]:
             self.send_byte(byte, is_data=True)
-        self._signal_level = lvl
+        self._signal_level = key
+        self.set_cursor(0, 0)
+
+    def set_wifi_level(self, level):
+        lvl = max(0, min(3, int(level)))
+        key = ("wifi", lvl)
+        if key == self._signal_level:
+            return
+        self.send_byte(0x48)  # CGRAM Slot 1 (0x40 + 1*8)
+        for byte in self.WIFI_GLYPHS[lvl]:
+            self.send_byte(byte, is_data=True)
+        self._signal_level = key
         self.set_cursor(0, 0)
 
     def clear(self):
@@ -315,6 +407,281 @@ class HD44780LCD:
 
 
 # ==========================================
+# MPV WEBRADIO ENGINE (S/PDIF 48kHz + Station-Offset)
+# ==========================================
+VOL_OFFSET_DB = {0: 0, 1: -3, 2: -5, 3: -6, 4: -9, 5: -12}
+
+
+def _clamp_vol_offset(val):
+    try:
+        lvl = int(val)
+    except Exception:
+        lvl = 0
+    return max(0, min(5, lvl))
+
+
+class MpvRadioPlayer:
+    """Steuert mpv ueber Unix-IPC fuer verlustfreie 48kHz S/PDIF-Ausgabe mit optionalem Stations-Pegel-Offset."""
+
+    def __init__(self, ipc_path=MPV_IPC_SOCKET):
+        self.ipc_path = ipc_path
+        self._proc = None
+        self._lock = threading.RLock()
+        self._req_seq = 1
+        self.current_url = ""
+        self.current_gain_db = 0.0
+        self._last_status = {
+            "playing": False,
+            "buffering": False,
+            "icy_title": "",
+            "codec": "",
+            "bitrate": 0,
+            "sample_rate": "",
+        }
+
+    def _is_running(self):
+        return self._proc is not None and self._proc.poll() is None
+
+    def _stop_locked(self):
+        self.current_url = ""
+        self.current_gain_db = 0.0
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self._proc.kill()
+                    self._proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            self._proc = None
+        try:
+            if os.path.exists(self.ipc_path):
+                os.unlink(self.ipc_path)
+        except Exception:
+            pass
+        self._last_status = {
+            "playing": False,
+            "buffering": False,
+            "icy_title": "",
+            "codec": "",
+            "bitrate": 0,
+            "sample_rate": "",
+        }
+
+    def _start_if_needed_locked(self):
+        if self._is_running() and os.path.exists(self.ipc_path):
+            return True
+        self._stop_locked()
+        cmd = [
+            "mpv",
+            "--no-video",
+            "--no-terminal",
+            "--idle=yes",
+            "--keep-open=no",
+            "--ao=alsa",
+            "--audio-device=alsa/default",
+            "--audio-samplerate=48000",
+            "--audio-channels=stereo",
+            "--audio-format=s16",
+            "--volume=100",
+            "--cache=yes",
+            "--demuxer-max-bytes=2MiB",
+            f"--input-ipc-server={self.ipc_path}",
+        ]
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            for _ in range(30):
+                if os.path.exists(self.ipc_path):
+                    return True
+                if not self._is_running():
+                    return False
+                time.sleep(0.1)
+            return os.path.exists(self.ipc_path)
+        except Exception as e:
+            logging.error(f"mpv konnte nicht gestartet werden: {e}")
+            self._proc = None
+            return False
+
+    def _ipc_batch(self, commands, timeout=0.8):
+        """Sendet ein oder mehrere IPC-Kommandos ueber eine Socket-Verbindung mit request_id-Matching."""
+        if not os.path.exists(self.ipc_path):
+            return {}
+        req_map = {}
+        payload_lines = []
+        for key, cmd in commands:
+            self._req_seq = (self._req_seq % 100000) + 1
+            rid = self._req_seq
+            req_map[rid] = key
+            payload_lines.append(json.dumps({"command": cmd, "request_id": rid}))
+        raw_out = ("\n".join(payload_lines) + "\n").encode("utf-8")
+
+        results = {}
+        deadline = time.monotonic() + timeout
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(self.ipc_path)
+                s.sendall(raw_out)
+                buf = b""
+                while len(results) < len(req_map):
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    s.settimeout(rem)
+                    try:
+                        chunk = s.recv(4096)
+                    except socket.timeout:
+                        break
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        try:
+                            obj = json.loads(line.decode("utf-8", errors="ignore"))
+                        except Exception:
+                            continue
+                        rid = obj.get("request_id")
+                        if rid in req_map:
+                            results[req_map[rid]] = obj
+        except Exception as e:
+            logging.debug(f"mpv IPC Fehler: {e}")
+        return results
+
+    def set_gain_db(self, db):
+        """Setzt die Pegelabsenkung in dB live waehrend der Wiedergabe (ohne Unterbrechung)."""
+        with self._lock:
+            try:
+                gain = max(-24.0, min(0.0, float(db)))
+            except Exception:
+                gain = 0.0
+            self.current_gain_db = gain
+            if not self._is_running():
+                return True
+            # mpv >= 0.36 unterstuetzt natives volume-gain in exakten dB bei volume=100
+            res = self._ipc_batch([("gain", ["set_property", "volume-gain", gain])], timeout=0.8).get("gain")
+            if res and res.get("error") == "success":
+                return True
+            # Fallback fuer aeltere mpv-Versionen (kubische Lautstaerke-Skala: vol = 100 * 10^(dB/60))
+            vol = round(100.0 * (10.0 ** (gain / 60.0)), 2)
+            res2 = self._ipc_batch([("vol", ["set_property", "volume", vol])], timeout=0.8).get("vol")
+            return bool(res2 and res2.get("error") == "success")
+
+    def play(self, url, gain_db=0.0):
+        with self._lock:
+            self.current_url = url or ""
+            if not url:
+                return False
+            if not self._start_if_needed_locked():
+                return False
+            self.set_gain_db(gain_db)
+            res = self._ipc_batch([("load", ["loadfile", url, "replace"])], timeout=1.8).get("load")
+            ok = bool(res and res.get("error") == "success")
+            if ok:
+                self._last_status["buffering"] = True
+                self._last_status["playing"] = False
+                self._last_status["icy_title"] = ""
+            return ok
+
+    def stop(self):
+        with self._lock:
+            self._stop_locked()
+
+    def get_status(self):
+        # Nie blockieren, falls gerade play()/stop() im Hintergrund laeuft
+        if not self._lock.acquire(blocking=False):
+            return dict(self._last_status)
+        try:
+            if not self._is_running():
+                return dict(self._last_status)
+            props = [
+                ("idle", ["get_property", "idle-active"]),
+                ("core_idle", ["get_property", "core-idle"]),
+                ("meta", ["get_property", "metadata"]),
+                ("title", ["get_property", "media-title"]),
+                ("codec", ["get_property", "audio-codec-name"]),
+                ("bitrate", ["get_property", "audio-bitrate"]),
+                ("aparams", ["get_property", "audio-params"]),
+            ]
+            res = self._ipc_batch(props, timeout=0.6)
+            if not res:
+                return dict(self._last_status)
+
+            def val(k):
+                item = res.get(k)
+                return item.get("data") if isinstance(item, dict) and item.get("error") == "success" else None
+
+            idle = bool(val("idle"))
+            core_idle = bool(val("core_idle"))
+            meta = val("meta")
+            media_title = val("title") or ""
+            codec_raw = val("codec") or ""
+            bitrate_raw = val("bitrate")
+            aparams = val("aparams")
+
+            icy_title = ""
+            if isinstance(meta, dict):
+                icy_title = (
+                    meta.get("icy-title")
+                    or meta.get("title")
+                    or ""
+                ).strip()
+                artist = (meta.get("artist") or "").strip()
+                if artist and icy_title and artist.lower() not in icy_title.lower():
+                    icy_title = f"{artist} - {icy_title}"
+            if not icy_title and media_title and not str(media_title).startswith(("http://", "https://")):
+                icy_title = str(media_title).strip()
+
+            codec_map = {
+                "aac": "AAC",
+                "mp3": "MP3",
+                "mp3float": "MP3",
+                "flac": "FLAC",
+                "opus": "OPUS",
+                "vorbis": "OGG Vorbis",
+                "mp2": "MP2",
+                "pcm_s16le": "PCM",
+            }
+            codec = codec_map.get(str(codec_raw).lower(), str(codec_raw).upper()) if codec_raw else ""
+
+            bitrate = 0
+            try:
+                if bitrate_raw:
+                    bitrate = int(round(float(bitrate_raw) / 1000.0))
+                elif isinstance(meta, dict) and meta.get("icy-br"):
+                    bitrate = int(str(meta["icy-br"]).strip())
+            except Exception:
+                bitrate = 0
+
+            sr_str = ""
+            if isinstance(aparams, dict) and aparams.get("samplerate"):
+                sr = int(aparams["samplerate"])
+                ch = int(aparams.get("channel-count") or 2)
+                ch_lbl = "Stereo" if ch >= 2 else "Mono"
+                sr_khz = f"{sr / 1000.0:.1f}".rstrip("0").rstrip(".")
+                sr_str = f"{sr_khz}kHz {ch_lbl}"
+
+            self._last_status = {
+                "playing": (not idle) and (not core_idle),
+                "buffering": (not idle) and core_idle,
+                "icy_title": icy_title,
+                "codec": codec,
+                "bitrate": bitrate,
+                "sample_rate": sr_str,
+            }
+            return dict(self._last_status)
+        finally:
+            self._lock.release()
+
+
+# ==========================================
 # DNT IPDIO MINI CONTROLLER DAEMON
 # ==========================================
 class IpdioMiniController:
@@ -337,13 +704,22 @@ class IpdioMiniController:
         # Persistenter Zustand laden
         self.state = self._load_state()
         self._state_mtime = os.path.getmtime(STATE_FILE) if os.path.exists(STATE_FILE) else 0.0
-        self.brightness = self.state.get("brightness", 85)
-        self.favorites = self.state.get("favorites", {"1": None, "2": None, "3": None})
+        self.brightness = self.state.get("brightness", 45)
+        self.source_mode = self.state.get("mode", "dab")
+        if self.source_mode not in ("dab", "webradio"):
+            self.source_mode = "dab"
 
-        self.pwm_brightness.set_percent(self.brightness)
+        raw_dab_favs = self.state.get("favorites_dab") or self.state.get("favorites") or {}
+        self.favorites_dab = {k: raw_dab_favs.get(k) for k in ("1", "2", "3")}
+        raw_web_favs = self.state.get("favorites_web") or {}
+        self.favorites_web = {k: raw_web_favs.get(k) for k in ("1", "2", "3")}
 
-        # Laufzeit-Zustand (initiale Senderliste aus state oder Fallback)
-        self.power_on = True
+        self.power_on = bool(self.state.get("power_on", True))
+        self.pwm_brightness.set_percent(self.brightness if self.power_on else 0)
+        if not self.power_on:
+            self.lcd.clear()
+
+        # Laufzeit-Zustand (DAB+ Senderliste aus state oder Fallback)
         self.has_scanned_stations = bool(self.state.get("stations_scanned", False))
         if isinstance(self.state.get("stations"), list):
             self.stations = self.state.get("stations")
@@ -357,6 +733,7 @@ class IpdioMiniController:
         self.current_station_idx = 0
         self.live_station_name = ""
         self._tuning_hold_until = 0.0
+        self._dab_restore_pending = False
         self._ens_stable_sig = None
         self._ens_stable_since = 0.0
         self.browse_idx = 0
@@ -364,6 +741,34 @@ class IpdioMiniController:
         self.show_dab_time = False
         self.dab_time_str = ""
         self.standby_station = self.state.get("standby_station")
+
+        # Webradio-Zustand (persoenliche Frontpanel-Liste + mpv Engine)
+        self.web_stations = self._load_web_stations()
+        self.current_web_idx = 0
+        self.current_web_station = None
+        saved_web_id = self.state.get("webradio_current_id")
+        if saved_web_id and self.web_stations:
+            for idx, wst in enumerate(self.web_stations):
+                if wst.get("id") == saved_web_id:
+                    self.current_web_idx = idx
+                    self.current_web_station = dict(wst)
+                    break
+        if self.current_web_station is None and self.web_stations:
+            self.current_web_station = dict(self.web_stations[0])
+        self.web_status = {
+            "playing": False,
+            "buffering": False,
+            "icy_title": "",
+            "codec": "",
+            "bitrate": 0,
+            "sample_rate": "",
+        }
+        self.mpv = MpvRadioPlayer()
+
+        # Standby RTL-TCP Status
+        self.rtl_tcp_active = False
+        self.rtl_tcp_client_ip = ""
+
         self._audio_lock = threading.Lock()
         self.snr_db = 18.4
         self.station_info = {
@@ -385,10 +790,9 @@ class IpdioMiniController:
             "genre": "Information",
         }
 
-        # UI Modus: 'normal' | 'browse' | 'menu' | 'station_info' | 'edit_brightness' | 'scanning'
+        # UI Modus: 'normal' | 'browse' | 'menu' | 'station_info' | 'edit_brightness' | 'scan_confirm' | 'scanning'
         #           | 'wifi_menu' | 'wifi_status' | 'wifi_scanning' | 'wifi_list' | 'wifi_key' | 'wifi_connecting'
         self.ui_mode = "normal"
-        self.menu_items = ["Senderinfo", "Sendersuchlauf", "Helligkeit", "WLAN / WiFi"]
         self.wifi_menu_items = ["WLAN Status", "Netzwerk suchen", "WLAN trennen"]
         self.menu_idx = 0
         self.info_page_idx = 0
@@ -426,7 +830,7 @@ class IpdioMiniController:
         self.btn_press_start = {}
         self.btn_long_handled = {}
 
-        # Encoder Interrupts (mit automatischem 1-kHz-Polling-Fallback für Bookworm/Kernel 6.6+)
+        # Encoder Interrupts (mit automatischem 1-kHz-Polling-Fallback für Bookworm/Trixie, Kernel 6.6+)
         self._stop_event = threading.Event()
         try:
             GPIO.add_event_detect(ENC_A, GPIO.BOTH, callback=self._handle_encoder)
@@ -476,15 +880,65 @@ class IpdioMiniController:
         except Exception as e:
             logging.debug(f"Sync von {STATE_FILE}: {e}")
 
+    def _load_web_stations(self):
+        try:
+            if os.path.exists(WEBRADIO_FILE):
+                with open(WEBRADIO_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict):
+                            item["volOffset"] = _clamp_vol_offset(item.get("volOffset", 0))
+                    return data
+        except Exception as e:
+            logging.warning(f"Webradio-Liste konnte nicht geladen werden: {e}")
+        defaults = [dict(x, volOffset=_clamp_vol_offset(x.get("volOffset", 0))) for x in DEFAULT_WEBRADIO_STATIONS]
+        self._save_web_stations(defaults)
+        return defaults
+
+    def _resolve_web_station_offset(self, station):
+        if isinstance(station, dict):
+            sid = station.get("id")
+            url = station.get("url")
+            for wst in self.web_stations:
+                if (sid and wst.get("id") == sid) or (url and wst.get("url") == url):
+                    return _clamp_vol_offset(wst.get("volOffset", 0))
+            return _clamp_vol_offset(station.get("volOffset", 0))
+        return 0
+
+    def _save_web_stations(self, stations=None):
+        lst = self.web_stations if stations is None else stations
+        try:
+            os.makedirs(os.path.dirname(WEBRADIO_FILE), exist_ok=True)
+            tmp_path = WEBRADIO_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(lst, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_path, WEBRADIO_FILE)
+        except Exception as e:
+            logging.warning(f"Fehler beim Speichern von {WEBRADIO_FILE}: {e}")
+
+    def _get_menu_items(self):
+        if self.source_mode == "webradio":
+            return ["Quelle: DAB+", "Senderinfo", "Helligkeit", "WLAN / WiFi"]
+        return ["Quelle: Webradio", "Senderinfo", "Sendersuchlauf", "Helligkeit", "WLAN / WiFi"]
+
+    def _active_station_list(self):
+        return self.web_stations if self.source_mode == "webradio" else self.stations
+
     def _save_state(self):
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
             data = {
+                "power_on": bool(self.power_on),
                 "brightness": self.brightness,
-                "favorites": self.favorites,
+                "mode": self.source_mode,
+                "favorites": self.favorites_dab,
+                "favorites_dab": self.favorites_dab,
+                "favorites_web": self.favorites_web,
                 "stations": self.stations,
                 "stations_scanned": self.has_scanned_stations,
                 "standby_station": self.standby_station,
+                "webradio_current_id": self.current_web_station.get("id") if isinstance(self.current_web_station, dict) else None,
             }
             tmp_path = STATE_FILE + ".tmp"
             with open(tmp_path, "w") as f:
@@ -561,18 +1015,23 @@ class IpdioMiniController:
             return
 
         if self.ui_mode in ("normal", "browse"):
+            active_list = self._active_station_list()
             if self.ui_mode == "normal":
-                self.browse_idx = self.current_station_idx
+                self.browse_idx = self.current_web_idx if self.source_mode == "webradio" else self.current_station_idx
+                if active_list and self.browse_idx >= len(active_list):
+                    self.browse_idx = 0
                 self.ui_mode = "browse"
-            if self.stations:
-                self.browse_idx = (self.browse_idx + direction) % len(self.stations)
+            if active_list:
+                self.browse_idx = (self.browse_idx + direction) % len(active_list)
             self.browse_timeout = time.time() + 4.5
 
         elif self.ui_mode == "menu":
-            self.menu_idx = (self.menu_idx + direction) % len(self.menu_items)
+            items = self._get_menu_items()
+            self.menu_idx = (self.menu_idx + direction) % len(items)
 
         elif self.ui_mode == "station_info":
-            self.info_page_idx = (self.info_page_idx + direction) % 6
+            pages_len = len(self._get_info_pages())
+            self.info_page_idx = (self.info_page_idx + direction) % max(1, pages_len)
             self.dls_scroll_pos = 0
 
         elif self.ui_mode == "edit_brightness":
@@ -595,34 +1054,43 @@ class IpdioMiniController:
 
     def _on_encoder_push(self):
         if not self.power_on:
-            self._toggle_power()
+            self._set_power(True)
             return
 
         if self.ui_mode == "normal":
             self.show_dab_time = not self.show_dab_time
-            if self.show_dab_time:
+            if self.show_dab_time and self.source_mode == "dab":
                 threading.Thread(target=self._fetch_status, daemon=True).start()
             return
 
         if self.ui_mode == "browse":
-            # Gewählten Sender aktivieren
-            if self.stations and 0 <= self.browse_idx < len(self.stations):
-                self.current_station_idx = self.browse_idx
-                st = self.stations[self.current_station_idx]
-                self._tune_station(st)
+            if self.source_mode == "webradio":
+                if self.web_stations and 0 <= self.browse_idx < len(self.web_stations):
+                    self.current_web_idx = self.browse_idx
+                    self._tune_web_station(self.web_stations[self.current_web_idx])
+            else:
+                if self.stations and 0 <= self.browse_idx < len(self.stations):
+                    self.current_station_idx = self.browse_idx
+                    self._tune_station(self.stations[self.current_station_idx])
             self.ui_mode = "normal"
 
         elif self.ui_mode == "menu":
-            if self.menu_idx == 0:
+            items = self._get_menu_items()
+            sel = items[self.menu_idx % len(items)]
+            if sel.startswith("Quelle:"):
+                target = "webradio" if self.source_mode == "dab" else "dab"
+                self._switch_source_mode(target)
+                self.ui_mode = "normal"
+            elif sel == "Senderinfo":
                 self.info_page_idx = 0
                 self.dls_scroll_pos = 0
                 self.ui_mode = "station_info"
-            elif self.menu_idx == 1:
+            elif sel == "Sendersuchlauf":
                 self.dls_scroll_pos = 0
                 self.ui_mode = "scan_confirm"
-            elif self.menu_idx == 2:
+            elif sel == "Helligkeit":
                 self.ui_mode = "edit_brightness"
-            elif self.menu_idx == 3:
+            elif sel == "WLAN / WiFi":
                 self._refresh_wifi_status()
                 self.wifi_menu_idx = 0
                 self.ui_mode = "wifi_menu"
@@ -718,7 +1186,8 @@ class IpdioMiniController:
                 else:
                     # Prüfe Langdruck für Favorit I, II, III (>= 1.2s) - außer bei WLAN-Key-Eingabe
                     if (
-                        self.ui_mode != "wifi_key"
+                        self.power_on
+                        and self.ui_mode != "wifi_key"
                         and name in ("FAV1", "FAV2", "FAV3")
                         and not self.btn_long_handled[name]
                     ):
@@ -726,6 +1195,18 @@ class IpdioMiniController:
                             self.btn_long_handled[name] = True
                             slot = name[-1]
                             self._save_favorite(slot)
+                    # Prüfe Langdruck auf REPLY (>= 1.2s) -> Direkter Quellenwechsel DAB+ <-> Webradio
+                    elif (
+                        self.power_on
+                        and name == "REPLY"
+                        and self.ui_mode not in ("wifi_key", "scanning", "wifi_scanning", "wifi_connecting")
+                        and not self.btn_long_handled[name]
+                    ):
+                        if (now - self.btn_press_start[name]) >= LONG_PRESS_SEC:
+                            self.btn_long_handled[name] = True
+                            target = "webradio" if self.source_mode == "dab" else "dab"
+                            self._switch_source_mode(target)
+                            self.ui_mode = "normal"
             else:
                 if name in self.btn_press_start:
                     # Taste wurde losgelassen
@@ -736,7 +1217,7 @@ class IpdioMiniController:
 
     def _on_short_press(self, name):
         if name == "POWER":
-            self._toggle_power()
+            self._set_power(not self.power_on)
             return
         if not self.power_on:
             return
@@ -807,30 +1288,97 @@ class IpdioMiniController:
         except Exception as e:
             logging.warning(f"Konnte ipdio-bridge.service nicht pruefen: {e}")
 
-    def _set_audio_standby(self, standby):
+    def _wait_for_network(self, timeout_sec=15.0):
+        """Wartet beim Coldboot kurz auf eine fertige Default-Route (WLAN/LAN), bevor mpv streamt."""
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if not self.power_on or self.source_mode != "webradio":
+                return False
+            rc, out, _ = self._run_cmd(["ip", "route", "show", "default"], timeout=2)
+            if rc == 0 and out.strip():
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _apply_runtime_mode(self):
+        """Synchronisiert Systemd-Dienste (abracadabra, rtl-tcp-standby) & mpv zum aktuellen Modus."""
+        if self.power_on and self.source_mode == "dab":
+            self._dab_restore_pending = True
+
         def worker():
             with self._audio_lock:
-                if standby:
-                    if self.power_on:
-                        return
-                    self._ensure_independent_bridge_unit()
-                    logging.info(f"Standby: Stoppe {ABRACADABRA_SERVICE} (Audio & SDR aus)")
+                self._ensure_independent_bridge_unit()
+                if not self.power_on:
+                    self._dab_restore_pending = False
+                    logging.info("Standby: Stoppe Audio (AbracaDABra & mpv) und starte rtl-tcp-standby.service")
+                    self.mpv.stop()
                     self._run_cmd(["systemctl", "stop", ABRACADABRA_SERVICE], timeout=10)
-                    # Falls noch ein alter Stream-Dienst aktiv sein sollte, sauber mitbeenden
                     for legacy in ("dabstream.service", "abracadabra-spdif.service"):
                         _, out, _ = self._run_cmd(["systemctl", "is-active", legacy], timeout=2)
                         if out.strip() in ("active", "activating"):
-                            logging.info(f"Standby: Stoppe veralteten Audio-Dienst '{legacy}'")
                             self._run_cmd(["systemctl", "stop", legacy], timeout=8)
-                else:
-                    if not self.power_on:
-                        return
-                    logging.info(f"Power ON: Starte {ABRACADABRA_SERVICE} (lokales S/PDIF Audio & WebIF aktiv)")
+                    self._run_cmd(["systemctl", "start", RTL_TCP_SERVICE], timeout=8)
+                    self._poll_rtl_tcp_status()
+                    return
+
+                # Aktiv (DAB+ oder Webradio): RTL-TCP immer zuerst sauber stoppen!
+                self._run_cmd(["systemctl", "stop", RTL_TCP_SERVICE], timeout=8)
+                self.rtl_tcp_active = False
+                self.rtl_tcp_client_ip = ""
+
+                if self.source_mode == "webradio":
+                    self._dab_restore_pending = False
+                    logging.info("Modus WEBRADIO: Stoppe AbracaDABra, starte mpv (S/PDIF 48kHz)")
+                    self._run_cmd(["systemctl", "stop", ABRACADABRA_SERVICE], timeout=10)
+                    time.sleep(0.25)
+                    if self.current_web_station is None and self.web_stations:
+                        self.current_web_idx = 0
+                        self.current_web_station = dict(self.web_stations[0])
+                    if isinstance(self.current_web_station, dict) and self.current_web_station.get("url"):
+                        target_url = self.current_web_station["url"]
+                        self.web_status["buffering"] = True
+                        self.web_status["playing"] = False
+                        self._wait_for_network(timeout_sec=15.0)
+                        if not self.power_on or self.source_mode != "webradio":
+                            return
+                        self._refresh_wifi_status()
+                        offset_lvl = self._resolve_web_station_offset(self.current_web_station)
+                        self.current_web_station["volOffset"] = offset_lvl
+                        self.mpv.play(target_url, gain_db=VOL_OFFSET_DB[offset_lvl])
+
+                        def retry_if_idle(u=target_url):
+                            for attempt in range(2):
+                                for _ in range(16):
+                                    time.sleep(0.25)
+                                    if not self.power_on or self.source_mode != "webradio":
+                                        return
+                                    if not isinstance(self.current_web_station, dict) or self.current_web_station.get("url") != u:
+                                        return
+                                st_mpv = self.mpv.get_status()
+                                if st_mpv.get("playing") or st_mpv.get("buffering"):
+                                    return
+                                with self._audio_lock:
+                                    if not self.power_on or self.source_mode != "webradio":
+                                        return
+                                    if not isinstance(self.current_web_station, dict) or self.current_web_station.get("url") != u:
+                                        return
+                                    lvl = self._resolve_web_station_offset(self.current_web_station)
+                                    logging.info(
+                                        f"Webradio Coldboot-Retry ({attempt + 2}/3) fuer {self.current_web_station.get('name', u)}"
+                                    )
+                                    self.mpv.play(u, gain_db=VOL_OFFSET_DB[lvl])
+
+                        threading.Thread(target=retry_if_idle, daemon=True).start()
+                    return
+
+                # Modus DAB+
+                try:
+                    logging.info("Modus DAB+: Stoppe mpv, starte abracadabra.service (S/PDIF 100%)")
+                    self.mpv.stop()
                     self._run_cmd(["systemctl", "start", ABRACADABRA_SERVICE], timeout=10)
-                    # Warte bis AbracaDABra WebIF erreichbar ist, und synchronisiere Sender
                     ready_status = None
                     for _ in range(24):
-                        if not self.power_on:
+                        if not self.power_on or self.source_mode != "dab":
                             return
                         st = self._send_api("status", method="GET", timeout=1.0)
                         if isinstance(st, dict) and st.get("deviceReady"):
@@ -839,70 +1387,186 @@ class IpdioMiniController:
                                 break
                         time.sleep(0.5)
 
-                    if not self.power_on:
+                    if not self.power_on or self.source_mode != "dab":
                         return
 
                     saved = self.standby_station
                     if isinstance(saved, dict) and saved.get("sid") and isinstance(ready_status, dict):
                         cur = ready_status.get("current") or {}
-                        cur_sid = str(cur.get("sid") or "").lower().strip()
+                        cur_sid = self._norm_sid(cur.get("sid"))
                         cur_label = (cur.get("label") or "").strip().lower()
-                        saved_sid = str(saved.get("sid") or "").lower().strip()
+                        cur_ch = str(ready_status.get("channel") or "").strip().upper()
+                        saved_sid = self._norm_sid(saved.get("sid"))
                         saved_name = (saved.get("name") or "").strip().lower()
-                        if (saved_sid and cur_sid and cur_sid != saved_sid) or (
-                            saved_name and cur_label and cur_label != saved_name
-                        ):
+                        saved_ch = str(saved.get("channel") or "").strip().upper()
+                        needs_tune = (
+                            (saved_sid and (not cur_sid or cur_sid != saved_sid))
+                            or (saved_ch and cur_ch and cur_ch != saved_ch)
+                            or (saved_name and cur_label and cur_label != saved_name)
+                        )
+                        if needs_tune:
+                            logging.info(f"Stelle letzten DAB+ Sender wieder her: {saved.get('name', saved_sid)}")
                             self._tune_station(saved)
                     self._fetch_status()
+                finally:
+                    self._dab_restore_pending = False
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _toggle_power(self):
-        self.power_on = not self.power_on
-        if self.power_on:
+    def _snapshot_dab_station(self):
+        if self.stations and 0 <= self.current_station_idx < len(self.stations):
+            self.standby_station = dict(self.stations[self.current_station_idx])
+        elif self.live_station_name:
+            self.standby_station = {
+                "name": self.live_station_name,
+                "channel": self.station_info.get("channel"),
+                "sid": self.station_info.get("sid"),
+                "scids": 0,
+            }
+
+    def _set_power(self, on, force_mode=None):
+        on = bool(on)
+        if on:
+            if force_mode in ("dab", "webradio"):
+                self.source_mode = force_mode
+            self.power_on = True
             self.pwm_brightness.set_percent(self.brightness)
             self.ui_mode = "normal"
-            self._set_audio_standby(False)
-            self._show_toast("dnt IPdio mini", "S/PDIF 100% AKTIV", 1.8)
-            threading.Thread(target=self._fetch_status, daemon=True).start()
+            self.show_dab_time = False
+            self.dls_scroll_pos = 0
+            self._save_state()
+            self._apply_runtime_mode()
+            lbl = "WEBRADIO AKTIV" if self.source_mode == "webradio" else "DAB+ S/PDIF 100%"
+            self._show_toast("dnt IPdio mini", lbl, 1.8)
         else:
-            if self.stations and 0 <= self.current_station_idx < len(self.stations):
-                self.standby_station = dict(self.stations[self.current_station_idx])
-                self._save_state()
-            elif self.live_station_name:
-                self.standby_station = {
-                    "name": self.live_station_name,
-                    "channel": self.station_info.get("channel"),
-                    "sid": self.station_info.get("sid"),
-                    "scids": 0,
-                }
-                self._save_state()
-            self._set_audio_standby(True)
+            if self.source_mode == "dab":
+                self._snapshot_dab_station()
+            self.power_on = False
+            self._save_state()
             self.show_dab_time = False
             self.dab_time_str = ""
+            self.ui_mode = "normal"
             self.lcd.write_line("   STANDBY...   ", 0)
             self.lcd.write_line("                ", 1)
-            time.sleep(0.6)
+            time.sleep(0.45)
             self.pwm_brightness.set_percent(0)
             self.lcd.clear()
+            self._apply_runtime_mode()
+
+    def _switch_source_mode(self, target_mode):
+        if target_mode not in ("dab", "webradio"):
+            return
+        if not self.power_on:
+            self._set_power(True, force_mode=target_mode)
+            return
+        if self.source_mode == target_mode:
+            return
+        if self.source_mode == "dab":
+            self._snapshot_dab_station()
+        self.source_mode = target_mode
+        self.ui_mode = "normal"
+        self.show_dab_time = False
+        self.dls_scroll_pos = 0
+        self._save_state()
+        self._apply_runtime_mode()
+        self._show_toast(
+            "QUELLE GEWECHSELT",
+            "Webradio" if target_mode == "webradio" else "DAB+ Radio",
+            1.6,
+        )
+
+    def _tune_web_station(self, station):
+        if not isinstance(station, dict) or not station.get("url"):
+            return
+        offset_lvl = self._resolve_web_station_offset(station)
+        gain_db = VOL_OFFSET_DB[offset_lvl]
+        logging.info(f"Wechsle Webradio-Sender: {station.get('name', station['url'])} (Offset {offset_lvl} / {gain_db} dB)")
+        self.current_web_station = dict(station)
+        self.current_web_station["volOffset"] = offset_lvl
+        for idx, wst in enumerate(self.web_stations):
+            if wst.get("id") == station.get("id") or wst.get("url") == station.get("url"):
+                self.current_web_idx = idx
+                break
+        self.web_status["icy_title"] = ""
+        self.web_status["buffering"] = True
+        self.web_status["playing"] = False
+        self.dls_scroll_pos = 0
+        self._save_state()
+
+        if not self.power_on or self.source_mode != "webradio":
+            self._set_power(True, force_mode="webradio")
+            return
+
+        def worker():
+            with self._audio_lock:
+                if self.power_on and self.source_mode == "webradio":
+                    self.mpv.play(station["url"], gain_db=gain_db)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_rtl_tcp_status(self):
+        _, act_out, _ = self._run_cmd(["systemctl", "is-active", RTL_TCP_SERVICE], timeout=2)
+        self.rtl_tcp_active = (act_out.strip() == "active")
+        client_ip = ""
+        if self.rtl_tcp_active:
+            rc, out, _ = self._run_cmd(
+                ["ss", "-Htn", "state", "established", f"( sport = :{RTL_TCP_PORT} )"],
+                timeout=2,
+            )
+            if rc == 0 and out:
+                for line in out.splitlines():
+                    parts = line.split()
+                    if len(parts) >= 5:
+                        peer = parts[4]
+                        # IPv6-mapped IPv4 ([::ffff:192.168.x.x]:port) oder IPv4:port bereinigen
+                        host = peer.rsplit(":", 1)[0].strip("[]")
+                        if host.startswith("::ffff:"):
+                            host = host[7:]
+                        if host:
+                            client_ip = host
+                            break
+        self.rtl_tcp_client_ip = client_ip
 
     def _save_favorite(self, slot):
-        if not self.power_on or not self.stations:
+        if not self.power_on:
+            return
+        roman = {"1": "I", "2": "II", "3": "III"}[slot]
+        if self.source_mode == "webradio":
+            st = self.current_web_station
+            if not st and self.web_stations and 0 <= self.current_web_idx < len(self.web_stations):
+                st = self.web_stations[self.current_web_idx]
+            if not st:
+                return
+            self.favorites_web[slot] = dict(st)
+            self._save_state()
+            logging.info(f"Webradio Favorit {roman} gespeichert: {st['name']}")
+            self._show_toast(f"WEB FAV {roman} GESP.", st["name"], 2.0)
+            return
+
+        if not self.stations:
             return
         st = self.stations[self.current_station_idx]
-        self.favorites[slot] = st
+        self.favorites_dab[slot] = st
         self._save_state()
-        roman = {"1": "I", "2": "II", "3": "III"}[slot]
-        logging.info(f"Favorit {roman} gespeichert: {st['name']}")
+        logging.info(f"DAB+ Favorit {roman} gespeichert: {st['name']}")
         self._show_toast(f"FAV {roman} GESPEICHERT", st["name"], 2.0)
 
     def _load_favorite(self, slot):
-        fav = self.favorites.get(slot)
         roman = {"1": "I", "2": "II", "3": "III"}[slot]
+        if self.source_mode == "webradio":
+            fav = self.favorites_web.get(slot)
+            if not fav:
+                self._show_toast(f"WEB FAV {roman} LEER", "Lang druecken=Sp.", 1.8)
+                return
+            self._tune_web_station(fav)
+            self.ui_mode = "normal"
+            self._show_toast(f"WEB FAVORIT {roman}", fav["name"], 1.4)
+            return
+
+        fav = self.favorites_dab.get(slot)
         if not fav:
             self._show_toast(f"FAVORIT {roman} LEER", "Lang druecken=Sp.", 1.8)
             return
-        # Finde Index in Senderliste oder tune direkt
         for idx, st in enumerate(self.stations):
             if st["id"] == fav.get("id") or st["name"] == fav.get("name"):
                 self.current_station_idx = idx
@@ -910,6 +1574,235 @@ class IpdioMiniController:
         self._tune_station(fav)
         self.ui_mode = "normal"
         self._show_toast(f"FAVORIT {roman}", fav["name"], 1.4)
+
+    # ------------------------------------------
+    # LOKALER CONTROL-SERVER FUER PORT-80 GATEWAY
+    # ------------------------------------------
+    def _build_gateway_status(self):
+        last_name = ""
+        if self.source_mode == "webradio":
+            if isinstance(self.current_web_station, dict):
+                last_name = self.current_web_station.get("name") or ""
+        else:
+            if self.live_station_name:
+                last_name = self.live_station_name
+            elif isinstance(self.standby_station, dict) and self.standby_station.get("name"):
+                last_name = self.standby_station["name"]
+            elif self.stations and 0 <= self.current_station_idx < len(self.stations):
+                last_name = self.stations[self.current_station_idx].get("name") or ""
+
+        return {
+            "powerOn": self.power_on,
+            "mode": self.source_mode,
+            "lastMode": self.source_mode,
+            "lastStationName": last_name,
+            "brightness": self.brightness,
+            "ip": self.wifi_status.get("ip", "--"),
+            "rtlTcp": {
+                "active": self.rtl_tcp_active,
+                "port": RTL_TCP_PORT,
+                "clientIp": self.rtl_tcp_client_ip,
+            },
+            "webradio": {
+                "playing": self.web_status.get("playing", False),
+                "buffering": self.web_status.get("buffering", False),
+                "icyTitle": self.web_status.get("icy_title", ""),
+                "codec": self.web_status.get("codec", ""),
+                "bitrate": self.web_status.get("bitrate", 0),
+                "sampleRate": self.web_status.get("sample_rate", ""),
+                "gainDb": VOL_OFFSET_DB[self._resolve_web_station_offset(self.current_web_station)],
+                "current": self.current_web_station,
+                "stations": self.web_stations,
+                "favorites": self.favorites_web,
+            },
+        }
+
+    def _handle_web_stations_cmd(self, payload):
+        action = payload.get("action")
+        if action == "add":
+            st = payload.get("station") or {}
+            name = str(st.get("name") or "").strip()[:64]
+            url = str(st.get("url") or "").strip()
+            if not name or not url.startswith(("http://", "https://")):
+                return {"ok": False, "error": "invalid_station"}
+            for existing in self.web_stations:
+                if existing.get("url") == url:
+                    return {"ok": True, "station": existing}
+            new_item = {
+                "id": str(st.get("id") or uuid.uuid4().hex[:12]),
+                "name": name,
+                "url": url,
+                "favicon": str(st.get("favicon") or "").strip(),
+                "country": str(st.get("country") or "").strip().upper()[:8],
+                "tags": str(st.get("tags") or "").strip()[:64],
+                "codec": str(st.get("codec") or "").strip().upper()[:16],
+                "bitrate": int(st.get("bitrate") or 0),
+                "volOffset": _clamp_vol_offset(st.get("volOffset", 0)),
+            }
+            self.web_stations.append(new_item)
+            self._save_web_stations()
+            return {"ok": True, "station": new_item}
+
+        if action == "set_offset":
+            sid = payload.get("id")
+            lvl = _clamp_vol_offset(payload.get("volOffset", 0))
+            updated = None
+            for s in self.web_stations:
+                if s.get("id") == sid:
+                    s["volOffset"] = lvl
+                    updated = s
+                    break
+            if updated is None:
+                return {"ok": False, "error": "station_not_found"}
+            fav_changed = False
+            for slot in ("1", "2", "3"):
+                fav = self.favorites_web.get(slot)
+                if isinstance(fav, dict) and (fav.get("id") == sid or fav.get("url") == updated.get("url")):
+                    fav["volOffset"] = lvl
+                    fav_changed = True
+            self._save_web_stations()
+            live_applied = False
+            cur = self.current_web_station
+            is_current = isinstance(cur, dict) and (cur.get("id") == sid or cur.get("url") == updated.get("url"))
+            if is_current:
+                cur["volOffset"] = lvl
+                if self.power_on and self.source_mode == "webradio":
+                    db_val = VOL_OFFSET_DB[lvl]
+                    threading.Thread(target=self.mpv.set_gain_db, args=(db_val,), daemon=True).start()
+                    live_applied = True
+            if fav_changed or is_current:
+                self._save_state()
+            logging.info(
+                f"Volume-Offset fuer '{updated.get('name')}' -> Stufe {lvl} ({VOL_OFFSET_DB[lvl]} dB, live={live_applied})"
+            )
+            return {
+                "ok": True,
+                "station": updated,
+                "volOffset": lvl,
+                "gainDb": VOL_OFFSET_DB[lvl],
+                "liveApplied": live_applied,
+            }
+
+        if action == "delete":
+            sid = payload.get("id")
+            self.web_stations = [s for s in self.web_stations if s.get("id") != sid]
+            for slot in ("1", "2", "3"):
+                if self.favorites_web.get(slot) and self.favorites_web[slot].get("id") == sid:
+                    self.favorites_web[slot] = None
+            if self.current_web_idx >= len(self.web_stations):
+                self.current_web_idx = max(0, len(self.web_stations) - 1)
+            self._save_web_stations()
+            self._save_state()
+            return {"ok": True}
+
+        if action == "move":
+            sid = payload.get("id")
+            delta = int(payload.get("delta") or 0)
+            idx = next((i for i, s in enumerate(self.web_stations) if s.get("id") == sid), None)
+            if idx is not None:
+                new_idx = max(0, min(len(self.web_stations) - 1, idx + delta))
+                if new_idx != idx:
+                    item = self.web_stations.pop(idx)
+                    self.web_stations.insert(new_idx, item)
+                    self._save_web_stations()
+            return {"ok": True}
+
+        return {"ok": False, "error": "unknown_action"}
+
+    def _start_control_server(self):
+        ctrl = self
+
+        class ControlHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, obj, status=200):
+                raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_json(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    return {}
+                try:
+                    return json.loads(self.rfile.read(length).decode("utf-8"))
+                except Exception:
+                    return {}
+
+            def do_GET(self):
+                if self.path == "/status":
+                    self._send_json(ctrl._build_gateway_status())
+                else:
+                    self._send_json({"ok": False, "error": "not_found"}, 404)
+
+            def do_POST(self):
+                body = self._read_json()
+                if self.path == "/power":
+                    if "powerOn" in body:
+                        ctrl._set_power(bool(body["powerOn"]))
+                    else:
+                        ctrl._set_power(not ctrl.power_on)
+                    self._send_json({"ok": True, "powerOn": ctrl.power_on, "mode": ctrl.source_mode})
+                elif self.path == "/mode":
+                    mode = str(body.get("mode") or "").lower()
+                    if mode == "standby":
+                        ctrl._set_power(False)
+                    elif mode in ("dab", "webradio"):
+                        ctrl._switch_source_mode(mode)
+                    else:
+                        self._send_json({"ok": False, "error": "invalid_mode"}, 400)
+                        return
+                    self._send_json({"ok": True, "powerOn": ctrl.power_on, "mode": ctrl.source_mode})
+                elif self.path == "/webradio/tune":
+                    sid = body.get("id")
+                    st = next((s for s in ctrl.web_stations if s.get("id") == sid), None) if sid else None
+                    if not st and body.get("url"):
+                        st = {
+                            "id": sid or f"tmp_{uuid.uuid4().hex[:8]}",
+                            "name": str(body.get("name") or "Webradio")[:64],
+                            "url": str(body.get("url")),
+                            "favicon": str(body.get("favicon") or ""),
+                            "country": str(body.get("country") or ""),
+                            "codec": str(body.get("codec") or ""),
+                            "bitrate": int(body.get("bitrate") or 0),
+                            "volOffset": _clamp_vol_offset(body.get("volOffset", 0)),
+                        }
+                    if not st:
+                        self._send_json({"ok": False, "error": "station_not_found"}, 404)
+                        return
+                    ctrl._tune_web_station(st)
+                    self._send_json({"ok": True, "current": ctrl.current_web_station})
+                elif self.path == "/webradio/stations":
+                    self._send_json(ctrl._handle_web_stations_cmd(body))
+                elif self.path == "/webradio/favorite":
+                    slot = str(body.get("slot") or "")
+                    if slot not in ("1", "2", "3"):
+                        self._send_json({"ok": False, "error": "invalid_slot"}, 400)
+                        return
+                    sid = body.get("id")
+                    if sid is None:
+                        ctrl.favorites_web[slot] = None
+                    else:
+                        st = next((s for s in ctrl.web_stations if s.get("id") == sid), None)
+                        if not st:
+                            self._send_json({"ok": False, "error": "station_not_found"}, 404)
+                            return
+                        ctrl.favorites_web[slot] = dict(st)
+                    ctrl._save_state()
+                    self._send_json({"ok": True, "favorites": ctrl.favorites_web})
+                else:
+                    self._send_json({"ok": False, "error": "not_found"}, 404)
+
+        try:
+            srv = ThreadingHTTPServer((CONTROL_HTTP_HOST, CONTROL_HTTP_PORT), ControlHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            logging.info(f"Control-API aktiv auf http://{CONTROL_HTTP_HOST}:{CONTROL_HTTP_PORT}")
+        except Exception as e:
+            logging.error(f"Control-API konnte nicht gestartet werden: {e}")
 
     # ------------------------------------------
     # ABRACADABRA WEBIF REST API (KejPi CLI)
@@ -933,6 +1826,8 @@ class IpdioMiniController:
     def _tune_station(self, station):
         logging.info(f"Wechsle Sender: {station['name']}")
         self.live_station_name = station["name"]
+        self.standby_station = dict(station)
+        self._save_state()
         self._tuning_hold_until = time.time() + 4.5
         self.current_dls = f"{station['name']} - Lade Radiotext..."
         self.dls_scroll_pos = 0
@@ -1148,6 +2043,7 @@ class IpdioMiniController:
                                         ex["name"] = item["name"]
                                         changed = True
 
+                            # Veraltete Sender im aktuell getunten Kanal erst nach stabilem Full Sync (>= 6 s) entfernen
                             if sync_level >= 2 and ens_valid:
                                 live_sig = (ch.upper(), tuple(sorted(live_keys)))
                                 if live_sig == self._ens_stable_sig:
@@ -1219,6 +2115,21 @@ class IpdioMiniController:
                             else:
                                 self.current_station_idx = len(self.stations) - 1
 
+                        # Letzten aktiven DAB+ Sender (auch bei Wechsel im AbracaDABra WebUI) fuer Coldboot merken
+                        if not self._dab_restore_pending and cur_sid and cur_label and ch:
+                            prev = self.standby_station if isinstance(self.standby_station, dict) else {}
+                            prev_key = self._svc_key(prev.get("channel"), prev.get("sid") or prev.get("id"), prev.get("scids", 0))
+                            live_key = self._svc_key(ch, cur.get("sid"), cur_scids)
+                            if live_key != prev_key:
+                                self.standby_station = {
+                                    "id": cur.get("sid"),
+                                    "sid": cur.get("sid"),
+                                    "scids": cur_scids,
+                                    "name": cur_label,
+                                    "channel": ch,
+                                }
+                                self._save_state()
+
                 # Optionale flache Felder als Fallback
                 if "dls" in data and data["dls"]:
                     self.current_dls = data["dls"]
@@ -1247,6 +2158,21 @@ class IpdioMiniController:
             pass
 
     def _get_info_pages(self):
+        if self.source_mode == "webradio":
+            st = self.current_web_station or {}
+            ws = self.web_status
+            codec = ws.get("codec") or st.get("codec") or "Stream"
+            br = ws.get("bitrate") or st.get("bitrate") or 0
+            br_txt = f"{br} kbps" if br else "VBR"
+            sr_txt = ws.get("sample_rate") or "48kHz Stereo"
+            icy = ws.get("icy_title") or st.get("name") or "Webradio"
+            meta = " · ".join([x for x in (st.get("country"), st.get("tags")) if x]) or "Internetradio"
+            return [
+                ("Info 1/3 Stream ", f"{codec} {br_txt} · {sr_txt} -> 48kHz S/PDIF"),
+                ("Info 2/3 Titel  ", icy),
+                ("Info 3/3 Quelle ", f"Webradio · {meta} · S/PDIF 100%"),
+            ]
+
         info = self.station_info
         return [
             (
@@ -1347,7 +2273,7 @@ class IpdioMiniController:
             ]
         return [
             ("WLAN 1/3 Verb.  ", f"{st['ssid']} - Signal {st['signal']}%"),
-            ("WLAN 2/3 IP/Web ", f"IP {st['ip']} - WebIF http://{st['ip']}:8080"),
+            ("WLAN 2/3 IP/Web ", f"IP {st['ip']} - WebIF http://{st['ip']}"),
             ("WLAN 3/3 Ger.   ", f"{WIFI_IFACE} AKTIV - GW {st['gateway']}"),
         ]
 
@@ -1455,6 +2381,14 @@ class IpdioMiniController:
     # ------------------------------------------
     def _render_lcd(self):
         if not self.power_on:
+            # Backlight bleibt im Standby immer 0% (aus)!
+            # Nur wenn ein RTL-TCP Client verbunden ist, dezent ohne Backlight anzeigen.
+            if self.rtl_tcp_client_ip:
+                self.lcd.write_line("RTL-TCP AKTIV   ", 0)
+                self.lcd.write_line(self.rtl_tcp_client_ip[:16].ljust(16), 1)
+            else:
+                self.lcd.write_line("                ", 0)
+                self.lcd.write_line("                ", 1)
             return
 
         now = time.time()
@@ -1467,16 +2401,19 @@ class IpdioMiniController:
             if now > self.browse_timeout:
                 self.ui_mode = "normal"
             else:
-                st = self.stations[self.browse_idx] if self.stations else {"name": "Kein Sender"}
-                line1 = f"Sender [{self.browse_idx+1}/{len(self.stations)}]"
+                active_list = self._active_station_list()
+                st = active_list[self.browse_idx] if (active_list and 0 <= self.browse_idx < len(active_list)) else {"name": "Kein Sender"}
+                prefix = "Web" if self.source_mode == "webradio" else "Sender"
+                line1 = f"{prefix} [{self.browse_idx+1}/{len(active_list)}]" if active_list else f"{prefix} [0/0]"
                 line2 = f"> {st['name']}"
                 self.lcd.write_line(line1, 0)
                 self.lcd.write_line(line2, 1)
                 return
 
         if self.ui_mode == "menu":
+            items = self._get_menu_items()
             self.lcd.write_line("MENU (Reply)    ", 0)
-            self.lcd.write_line(f"> {self.menu_items[self.menu_idx]}", 1)
+            self.lcd.write_line(f"> {items[self.menu_idx % len(items)]}", 1)
             return
 
         if self.ui_mode == "station_info":
@@ -1562,7 +2499,40 @@ class IpdioMiniController:
             self.lcd.write_line(f"> {self.wifi_target_net.get('ssid', '')}", 1)
             return
 
-        # Normaler Wiedergabe-Modus
+        # Normaler Wiedergabe-Modus: Webradio
+        if self.source_mode == "webradio":
+            st = self.current_web_station or (self.web_stations[0] if self.web_stations else None)
+            st_name = st["name"] if isinstance(st, dict) and st.get("name") else "Webradio"
+            if not self.wifi_status.get("connected"):
+                wifi_lvl = 0
+            else:
+                wsig = int(self.wifi_status.get("signal") or 0)
+                wifi_lvl = 3 if wsig >= 70 else (2 if wsig >= 35 else 1)
+            self.lcd.set_wifi_level(wifi_lvl)
+            line1 = f"{st_name[:14].ljust(14)}|{chr(1)}"
+            self.lcd.write_line(line1, 0)
+
+            if self.show_dab_time:
+                line2 = time.strftime("%d.%m.%Y %H:%M").ljust(16)[:16]
+            else:
+                ws = self.web_status
+                if ws.get("icy_title"):
+                    ticker = ws["icy_title"]
+                elif ws.get("buffering"):
+                    ticker = "Puffert Stream..."
+                else:
+                    parts = [p for p in (ws.get("codec") or (st.get("codec") if st else ""), f"{ws['bitrate']}k" if ws.get("bitrate") else "") if p]
+                    ticker = " ".join(parts) if parts else "Webradio S/PDIF"
+                if len(ticker) <= 16:
+                    line2 = ticker.ljust(16)
+                else:
+                    padded = ticker + "  +++  "
+                    idx = self.dls_scroll_pos % len(padded)
+                    line2 = (padded[idx:] + padded[:idx])[:16]
+            self.lcd.write_line(line2, 1)
+            return
+
+        # Normaler Wiedergabe-Modus: DAB+
         if self.live_station_name:
             st_name = self.live_station_name
         elif self.stations and 0 <= self.current_station_idx < len(self.stations):
@@ -1585,18 +2555,35 @@ class IpdioMiniController:
                 line2 = (padded_dls[idx:] + padded_dls[:idx])[:16]
         self.lcd.write_line(line2, 1)
 
+    def _status_poll_loop(self):
+        """Fragt DAB+, mpv oder RTL-TCP Status im Hintergrund ab, damit LCD & Tasten nie blockieren."""
+        wifi_tick = 0
+        while not self._stop_event.is_set():
+            try:
+                if not self.power_on:
+                    self._poll_rtl_tcp_status()
+                elif self.source_mode == "webradio":
+                    self.web_status = self.mpv.get_status()
+                    wifi_tick += 1
+                    if wifi_tick >= 6:
+                        wifi_tick = 0
+                        self._refresh_wifi_status()
+                elif self.ui_mode != "scanning":
+                    self._fetch_status()
+            except Exception as e:
+                logging.debug(f"Status-Poll Fehler: {e}")
+            self._stop_event.wait(1.5)
+
     def run(self):
-        poll_timer = 0.0  # Sofort beim Start Sendername & Status von AbracaDABra abrufen
         self._ensure_independent_bridge_unit()
+        self._start_control_server()
+        # Beim Coldboot gespeicherten Zustand (Standby, DAB+ oder Webradio) inkl. letztem Sender wiederherstellen
+        self._apply_runtime_mode()
+        threading.Thread(target=self._status_poll_loop, daemon=True).start()
         try:
             while True:
                 now = time.time()
                 self._poll_buttons()
-
-                if now - poll_timer > 1.5:
-                    poll_timer = now
-                    if self.power_on and self.ui_mode != "scanning":
-                        self._fetch_status()
 
                 if self.power_on and (now - self.last_scroll_time > 0.35):
                     self.last_scroll_time = now
@@ -1608,6 +2595,7 @@ class IpdioMiniController:
             logging.info("Beende dnt IPdio mini Bridge...")
         finally:
             self._stop_event.set()
+            self.mpv.stop()
             self.lcd.clear()
             self.pwm_brightness.stop()
             GPIO.cleanup()
