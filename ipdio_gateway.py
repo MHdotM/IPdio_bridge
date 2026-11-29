@@ -463,7 +463,7 @@ input:focus,select:focus{border-color:#38bdf8;}
       <div class="stats-row">
         <div class="stat"><div class="k">Audio-Codec</div><div class="v" id="npCodec">--</div></div>
         <div class="stat"><div class="k">Bitrate / Format</div><div class="v" id="npBitrate">--</div></div>
-        <div class="stat"><div class="k">Ausgang</div><div class="v" id="npOut">S/PDIF 48kHz &middot; 0 dB</div></div>
+        <div class="stat"><div class="k">Ausgang</div><div class="v" id="npOut">S/PDIF &middot; 0 dB</div></div>
       </div>
     </div>
 
@@ -601,9 +601,12 @@ const OFFSET_STEPS = [
   {lvl: 5, db: -12, label: '-12 dB'},
 ];
 
-function formatOutputText(lvl){
+function formatOutputText(lvl, wr){
   const step = OFFSET_STEPS[Math.max(0, Math.min(5, Number(lvl) || 0))];
-  return 'S/PDIF 48kHz · ' + step.label;
+  const rateLbl = (wr && wr.outRateLabel) ? wr.outRateLabel : '';
+  const bits = (wr && wr.outBitDepth) ? (wr.outBitDepth + ' Bit') : '';
+  const spdifMeta = [rateLbl, bits].filter(Boolean).join(' / ');
+  return 'S/PDIF' + (spdifMeta ? (' ' + spdifMeta) : '') + ' · ' + step.label;
 }
 
 async function setOffsetByIdx(idx, val){
@@ -614,7 +617,7 @@ async function setOffsetByIdx(idx, val){
   const cur = stateData.webradio.current;
   if(cur && ((cur.id && cur.id === st.id) || (cur.url && cur.url === st.url))){
     cur.volOffset = lvl;
-    document.getElementById('npOut').textContent = formatOutputText(lvl);
+    document.getElementById('npOut').textContent = formatOutputText(lvl, stateData.webradio);
   }
   renderMyList();
   await fetch('/gateway/webradio/stations',{
@@ -803,7 +806,7 @@ async function pollStatus(){
     if(wr.sampleRate) brParts.push(wr.sampleRate);
     document.getElementById('npBitrate').textContent = brParts.join(' · ') || '--';
     const curOff = cur ? (parseInt(cur.volOffset, 10) || 0) : 0;
-    document.getElementById('npOut').textContent = formatOutputText(curOff);
+    document.getElementById('npOut').textContent = formatOutputText(curOff, wr);
 
     const listSig = JSON.stringify({s: wr.stations, f: wr.favorites, c: cur && cur.id, u: cur && cur.url, o: curOff});
     if(listSig !== lastStationsJson){

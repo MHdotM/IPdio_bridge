@@ -86,6 +86,7 @@ ALL_LOGICAL_KEYS = ["POWER", "BACK", "REPLY", "FAV1", "FAV2", "FAV3", "ENC_BTN"]
 
 ABRACADABRA_API_URL = "http://127.0.0.1:8080/api"
 ABRACADABRA_SERVICE = "abracadabra.service"
+RASPDIF_SERVICE = "raspdif.service"
 RTL_TCP_SERVICE = "rtl-tcp-standby.service"
 RTL_TCP_PORT = 1234
 STATE_FILE = "/opt/dab-radio/radio_state.json"
@@ -423,7 +424,7 @@ class HD44780LCD:
 
 
 # ==========================================
-# MPV WEBRADIO ENGINE (S/PDIF 48kHz + Station-Offset)
+# MPV WEBRADIO ENGINE (S/PDIF Auto-Rate + Station-Offset)
 # ==========================================
 VOL_OFFSET_DB = {0: 0, 1: -3, 2: -5, 3: -6, 4: -9, 5: -12}
 
@@ -437,7 +438,7 @@ def _clamp_vol_offset(val):
 
 
 class MpvRadioPlayer:
-    """Steuert mpv ueber Unix-IPC fuer verlustfreie 48kHz S/PDIF-Ausgabe mit optionalem Stations-Pegel-Offset."""
+    """Steuert mpv ueber Unix-IPC fuer verlustfreie Auto-Rate S/PDIF-Ausgabe mit optionalem Stations-Pegel-Offset."""
 
     def __init__(self, ipc_path=MPV_IPC_SOCKET):
         self.ipc_path = ipc_path
@@ -453,6 +454,9 @@ class MpvRadioPlayer:
             "codec": "",
             "bitrate": 0,
             "sample_rate": "",
+            "out_sample_rate": 0,
+            "out_rate_label": "",
+            "out_bit_depth": 0,
         }
 
     def _is_running(self):
@@ -484,6 +488,9 @@ class MpvRadioPlayer:
             "codec": "",
             "bitrate": 0,
             "sample_rate": "",
+            "out_sample_rate": 0,
+            "out_rate_label": "",
+            "out_bit_depth": 0,
         }
 
     def _start_if_needed_locked(self):
@@ -498,9 +505,7 @@ class MpvRadioPlayer:
             "--keep-open=no",
             "--ao=alsa",
             "--audio-device=alsa/default",
-            "--audio-samplerate=48000",
             "--audio-channels=stereo",
-            "--audio-format=s16",
             "--volume=100",
             "--cache=yes",
             "--demuxer-max-bytes=2MiB",
@@ -625,6 +630,7 @@ class MpvRadioPlayer:
                 ("codec", ["get_property", "audio-codec-name"]),
                 ("bitrate", ["get_property", "audio-bitrate"]),
                 ("aparams", ["get_property", "audio-params"]),
+                ("aout_params", ["get_property", "audio-out-params"]),
             ]
             res = self._ipc_batch(props, timeout=0.6)
             if not res:
@@ -641,6 +647,7 @@ class MpvRadioPlayer:
             codec_raw = val("codec") or ""
             bitrate_raw = val("bitrate")
             aparams = val("aparams")
+            aout_params = val("aout_params")
 
             icy_title = ""
             if isinstance(meta, dict):
@@ -684,6 +691,20 @@ class MpvRadioPlayer:
                 sr_khz = f"{sr / 1000.0:.1f}".rstrip("0").rstrip(".")
                 sr_str = f"{sr_khz}kHz {ch_lbl}"
 
+            out_p = aout_params if (isinstance(aout_params, dict) and aout_params.get("samplerate")) else (aparams if isinstance(aparams, dict) else {})
+            out_rate = 0
+            out_rate_lbl = ""
+            out_bits = 0
+            if isinstance(out_p, dict) and out_p.get("samplerate"):
+                out_rate = int(out_p["samplerate"])
+                out_khz = f"{out_rate / 1000.0:.1f}".rstrip("0").rstrip(".")
+                out_rate_lbl = f"{out_khz} kHz"
+                out_fmt = str(out_p.get("format") or "").lower()
+                if out_fmt in ("s24", "s32", "float", "floatp", "double"):
+                    out_bits = 24
+                elif out_fmt:
+                    out_bits = 16
+
             self._last_status = {
                 "playing": (not idle) and (not core_idle),
                 "buffering": (not idle) and core_idle,
@@ -691,6 +712,9 @@ class MpvRadioPlayer:
                 "codec": codec,
                 "bitrate": bitrate,
                 "sample_rate": sr_str,
+                "out_sample_rate": out_rate,
+                "out_rate_label": out_rate_lbl,
+                "out_bit_depth": out_bits,
             }
             return dict(self._last_status)
         finally:
@@ -780,6 +804,9 @@ class IpdioMiniController:
             "codec": "",
             "bitrate": 0,
             "sample_rate": "",
+            "out_sample_rate": 0,
+            "out_rate_label": "",
+            "out_bit_depth": 0,
         }
         self.mpv = MpvRadioPlayer()
 
@@ -1319,7 +1346,7 @@ class IpdioMiniController:
         return False
 
     def _apply_runtime_mode(self):
-        """Synchronisiert Systemd-Dienste (abracadabra, rtl-tcp-standby) & mpv zum aktuellen Modus."""
+        """Synchronisiert Systemd-Dienste (raspdif, abracadabra, rtl-tcp-standby) & mpv zum aktuellen Modus."""
         if self.power_on and self.source_mode == "dab":
             self._dab_restore_pending = True
 
@@ -1328,25 +1355,32 @@ class IpdioMiniController:
                 self._ensure_independent_bridge_unit()
                 if not self.power_on:
                     self._dab_restore_pending = False
-                    logging.info("Standby: Stoppe Audio (AbracaDABra & mpv) und starte rtl-tcp-standby.service")
+                    logging.info("Standby: Stoppe Audio (mpv, AbracaDABra & raspdif) und starte rtl-tcp-standby.service")
                     self.mpv.stop()
                     self._run_cmd(["systemctl", "stop", ABRACADABRA_SERVICE], timeout=10)
                     for legacy in ("dabstream.service", "abracadabra-spdif.service"):
                         _, out, _ = self._run_cmd(["systemctl", "is-active", legacy], timeout=2)
                         if out.strip() in ("active", "activating"):
                             self._run_cmd(["systemctl", "stop", legacy], timeout=8)
+                    self._run_cmd(["systemctl", "stop", RASPDIF_SERVICE], timeout=8)
                     self._run_cmd(["systemctl", "start", RTL_TCP_SERVICE], timeout=8)
                     self._poll_rtl_tcp_status()
                     return
 
-                # Aktiv (DAB+ oder Webradio): RTL-TCP immer zuerst sauber stoppen!
+                # Aktiv (DAB+ oder Webradio): RTL-TCP stoppen & raspdif ZUERST starten (vor Audioausgabe)!
                 self._run_cmd(["systemctl", "stop", RTL_TCP_SERVICE], timeout=8)
                 self.rtl_tcp_active = False
                 self.rtl_tcp_client_ip = ""
 
+                _, r_out, _ = self._run_cmd(["systemctl", "is-active", RASPDIF_SERVICE], timeout=2)
+                if r_out.strip() != "active":
+                    logging.info("Starte raspdif.service vor Audioausgabe (S/PDIF Auto-Rate)...")
+                    self._run_cmd(["systemctl", "start", RASPDIF_SERVICE], timeout=8)
+                    time.sleep(0.35)
+
                 if self.source_mode == "webradio":
                     self._dab_restore_pending = False
-                    logging.info("Modus WEBRADIO: Stoppe AbracaDABra, starte mpv (S/PDIF 48kHz)")
+                    logging.info("Modus WEBRADIO: Stoppe AbracaDABra, starte mpv (S/PDIF Auto-Rate)")
                     self._run_cmd(["systemctl", "stop", ABRACADABRA_SERVICE], timeout=10)
                     time.sleep(0.25)
                     if self.current_web_station is None and self.web_stations:
@@ -1662,6 +1696,9 @@ class IpdioMiniController:
                 "codec": self.web_status.get("codec", ""),
                 "bitrate": self.web_status.get("bitrate", 0),
                 "sampleRate": self.web_status.get("sample_rate", ""),
+                "outSampleRate": self.web_status.get("out_sample_rate", 0),
+                "outRateLabel": self.web_status.get("out_rate_label", ""),
+                "outBitDepth": self.web_status.get("out_bit_depth", 0),
                 "gainDb": VOL_OFFSET_DB[self._resolve_web_station_offset(self.current_web_station)],
                 "current": self.current_web_station,
                 "stations": self.web_stations,
@@ -2330,11 +2367,23 @@ class IpdioMiniController:
             codec = ws.get("codec") or st.get("codec") or "Stream"
             br = ws.get("bitrate") or st.get("bitrate") or 0
             br_txt = f"{br} kbps" if br else "VBR"
-            sr_txt = ws.get("sample_rate") or "48kHz Stereo"
+            sr_txt = ws.get("sample_rate") or ""
+            out_rate_lbl = ws.get("out_rate_label") or ""
+            out_bits = ws.get("out_bit_depth") or 0
+            if out_rate_lbl and out_bits:
+                spdif_lbl = f"{out_rate_lbl}/{out_bits}Bit S/PDIF"
+            elif out_rate_lbl:
+                spdif_lbl = f"{out_rate_lbl} S/PDIF"
+            else:
+                spdif_lbl = "S/PDIF Auto"
             icy = ws.get("icy_title") or st.get("name") or "Webradio"
             meta = " · ".join([x for x in (st.get("country"), st.get("tags")) if x]) or "Internetradio"
+            stream_parts = [f"{codec} {br_txt}"]
+            if sr_txt:
+                stream_parts.append(sr_txt)
+            stream_parts.append(spdif_lbl)
             return [
-                ("Info 1/3 Stream ", f"{codec} {br_txt} · {sr_txt} -> 48kHz S/PDIF"),
+                ("Info 1/3 Stream ", " · ".join(stream_parts)),
                 ("Info 2/3 Titel  ", icy),
                 ("Info 3/3 Quelle ", f"Webradio · {meta} · S/PDIF 100%"),
             ]
