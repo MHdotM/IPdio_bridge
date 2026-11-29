@@ -506,6 +506,7 @@ class MpvRadioPlayer:
             "--ao=alsa",
             "--audio-device=alsa/default",
             "--audio-channels=stereo",
+            "--gapless-audio=no",
             "--volume=100",
             "--cache=yes",
             "--demuxer-max-bytes=2MiB",
@@ -691,19 +692,23 @@ class MpvRadioPlayer:
                 sr_khz = f"{sr / 1000.0:.1f}".rstrip("0").rstrip(".")
                 sr_str = f"{sr_khz}kHz {ch_lbl}"
 
-            out_p = aout_params if (isinstance(aout_params, dict) and aout_params.get("samplerate")) else (aparams if isinstance(aparams, dict) else {})
             out_rate = 0
             out_rate_lbl = ""
             out_bits = 0
-            if isinstance(out_p, dict) and out_p.get("samplerate"):
-                out_rate = int(out_p["samplerate"])
+            if (not idle) and (not core_idle):
+                out_rate, out_bits = self._read_aloop_hw_params()
+            if out_rate <= 0:
+                out_p = aout_params if (isinstance(aout_params, dict) and aout_params.get("samplerate")) else (aparams if isinstance(aparams, dict) else {})
+                if isinstance(out_p, dict) and out_p.get("samplerate"):
+                    out_rate = int(out_p["samplerate"])
+                    out_fmt = str(out_p.get("format") or "").lower()
+                    if out_fmt in ("s24", "s32", "s32p", "float", "floatp", "double", "doublep"):
+                        out_bits = 24
+                    elif out_fmt:
+                        out_bits = 16
+            if out_rate > 0:
                 out_khz = f"{out_rate / 1000.0:.1f}".rstrip("0").rstrip(".")
                 out_rate_lbl = f"{out_khz} kHz"
-                out_fmt = str(out_p.get("format") or "").lower()
-                if out_fmt in ("s24", "s32", "float", "floatp", "double"):
-                    out_bits = 24
-                elif out_fmt:
-                    out_bits = 16
 
             self._last_status = {
                 "playing": (not idle) and (not core_idle),
@@ -719,6 +724,38 @@ class MpvRadioPlayer:
             return dict(self._last_status)
         finally:
             self._lock.release()
+
+    @staticmethod
+    def _read_aloop_hw_params():
+        """Liest echte Live-Hardware-Rate & Bittiefe direkt aus snd-aloop (procfs, 0 Disk-I/O)."""
+        for path in (
+            "/proc/asound/Loopback/pcm1c/sub0/hw_params",
+            "/proc/asound/Loopback/pcm0p/sub0/hw_params",
+            "/proc/asound/card0/pcm1c/sub0/hw_params",
+        ):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    txt = f.read().strip()
+                if not txt or txt == "closed":
+                    continue
+                rate = 0
+                bits = 0
+                for line in txt.splitlines():
+                    line = line.strip()
+                    if line.startswith("rate:"):
+                        tok = line.split(":", 1)[1].strip().split()[0]
+                        rate = int(tok)
+                    elif line.startswith("format:"):
+                        fmt = line.split(":", 1)[1].strip().upper()
+                        if fmt in ("S24_LE", "S24_3LE", "S32_LE", "FLOAT_LE"):
+                            bits = 24
+                        elif fmt:
+                            bits = 16
+                if rate > 0:
+                    return rate, bits
+            except Exception:
+                continue
+        return 0, 0
 
 
 # ==========================================
