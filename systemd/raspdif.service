@@ -1,13 +1,16 @@
 [Unit]
-Description=raspdif Software S/PDIF Output
+Description=raspdif Software S/PDIF Output (ALSA Auto-Rate)
 After=sound.target
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/bin/sh -c 'arecord -D hw:Loopback,1,0 -f S16_LE -c 2 -r 48000 -t raw -q | /usr/local/bin/raspdif -d -k -r 48000'
+ExecStart=/usr/local/bin/raspdif --alsa hw:Loopback,1,0
 Restart=always
 RestartSec=1
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=raspdif
 
 [Install]
 WantedBy=multi-user.target
