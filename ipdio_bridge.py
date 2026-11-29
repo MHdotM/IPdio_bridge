@@ -734,6 +734,7 @@ class IpdioMiniController:
         self.live_station_name = ""
         self._tuning_hold_until = 0.0
         self._dab_restore_pending = False
+        self._tune_seq = 0
         self._ens_stable_sig = None
         self._ens_stable_since = 0.0
         self.browse_idx = 0
@@ -1375,14 +1376,26 @@ class IpdioMiniController:
                 try:
                     logging.info("Modus DAB+: Stoppe mpv, starte abracadabra.service (S/PDIF 100%)")
                     self.mpv.stop()
+                    saved = dict(self.standby_station) if isinstance(self.standby_station, dict) else None
+                    saved_ch = str(saved.get("channel") or "").strip().upper() if saved else ""
+                    saved_sid = self._norm_sid(saved.get("sid") or saved.get("id")) if saved else ""
+                    saved_name = str(saved.get("name") or "").strip() if saved else ""
+                    if saved_name:
+                        self.live_station_name = saved_name
+                        self._tuning_hold_until = time.time() + 14.0
+
                     self._run_cmd(["systemctl", "start", ABRACADABRA_SERVICE], timeout=10)
                     ready_status = None
-                    for _ in range(24):
+                    for _ in range(30):
                         if not self.power_on or self.source_mode != "dab":
                             return
                         st = self._send_api("status", method="GET", timeout=1.0)
                         if isinstance(st, dict) and st.get("deviceReady"):
                             ready_status = st
+                            cur_ch = str(st.get("channel") or "").strip().upper()
+                            # Wenn ein anderer Zielkanal gespeichert ist, nicht erst auf Services des Startkanals warten
+                            if saved_ch and cur_ch != saved_ch:
+                                break
                             if st.get("services"):
                                 break
                         time.sleep(0.5)
@@ -1390,23 +1403,22 @@ class IpdioMiniController:
                     if not self.power_on or self.source_mode != "dab":
                         return
 
-                    saved = self.standby_station
-                    if isinstance(saved, dict) and saved.get("sid") and isinstance(ready_status, dict):
+                    if saved and (saved_sid or saved_name) and isinstance(ready_status, dict):
                         cur = ready_status.get("current") or {}
                         cur_sid = self._norm_sid(cur.get("sid"))
                         cur_label = (cur.get("label") or "").strip().lower()
                         cur_ch = str(ready_status.get("channel") or "").strip().upper()
-                        saved_sid = self._norm_sid(saved.get("sid"))
-                        saved_name = (saved.get("name") or "").strip().lower()
-                        saved_ch = str(saved.get("channel") or "").strip().upper()
                         needs_tune = (
-                            (saved_sid and (not cur_sid or cur_sid != saved_sid))
-                            or (saved_ch and cur_ch and cur_ch != saved_ch)
-                            or (saved_name and cur_label and cur_label != saved_name)
+                            (saved_ch and cur_ch != saved_ch)
+                            or (saved_sid and (not cur_sid or cur_sid != saved_sid))
+                            or (saved_name and cur_label and cur_label != saved_name.lower())
                         )
                         if needs_tune:
-                            logging.info(f"Stelle letzten DAB+ Sender wieder her: {saved.get('name', saved_sid)}")
-                            self._tune_station(saved)
+                            logging.info(
+                                f"Stelle letzten DAB+ Sender wieder her: {saved_name or saved_sid} (Kanal {saved_ch or '--'})"
+                            )
+                            self._tune_seq += 1
+                            self._tune_station_sync(saved, tune_seq=self._tune_seq, verify_after_boot=True)
                     self._fetch_status()
                 finally:
                     self._dab_restore_pending = False
@@ -1414,6 +1426,24 @@ class IpdioMiniController:
         threading.Thread(target=worker, daemon=True).start()
 
     def _snapshot_dab_station(self):
+        # Zuerst direkt den echten Live-Zustand von AbracaDABra abfragen (deckt auch WebUI-Wechsel ab)
+        live = self._send_api("status", method="GET", timeout=0.8)
+        if isinstance(live, dict):
+            cur = live.get("current") or {}
+            cur_sid = cur.get("sid")
+            cur_ch = str(live.get("channel") or "").strip().upper()
+            cur_label = str(cur.get("label") or cur.get("name") or "").strip()
+            if cur_sid and cur_ch:
+                self.standby_station = {
+                    "id": cur_sid,
+                    "sid": cur_sid,
+                    "scids": int(cur.get("scids") or 0),
+                    "name": cur_label or self.live_station_name or str(cur_sid),
+                    "channel": cur_ch,
+                }
+                return
+        if isinstance(self.standby_station, dict) and self.standby_station.get("sid") and self.standby_station.get("channel"):
+            return
         if self.stations and 0 <= self.current_station_idx < len(self.stations):
             self.standby_station = dict(self.stations[self.current_station_idx])
         elif self.live_station_name:
@@ -1823,30 +1853,144 @@ class IpdioMiniController:
             logging.debug(f"AbracaDABra API ({endpoint}): {e}")
             return None
 
+    def _tune_station_sync(self, station, tune_seq=None, verify_after_boot=False):
+        """Synchrones, verifiziertes DAB+ Tuning (live Kanalcheck -> /api/tune -> warten auf FIC/services -> /api/service -> pruefen)."""
+        if not isinstance(station, dict):
+            return False
+        target_ch = str(station.get("channel") or "").strip().upper()
+        raw_sid = station.get("sid") or station.get("id")
+        target_sid_norm = self._norm_sid(raw_sid)
+        target_scids = int(station.get("scids") or 0)
+        target_name = str(station.get("name") or "").strip()
+        if not target_sid_norm and not target_name:
+            return False
+
+        def aborted():
+            if not self.power_on or self.source_mode != "dab":
+                return True
+            if tune_seq is not None and tune_seq != self._tune_seq:
+                return True
+            return False
+
+        def find_matching_svc(st_obj):
+            if not isinstance(st_obj, dict):
+                return None
+            svcs = st_obj.get("services")
+            if not isinstance(svcs, list):
+                return None
+            for svc in svcs:
+                s_sid = self._norm_sid(svc.get("sid") or svc.get("id"))
+                s_scids = int(svc.get("scids") or 0)
+                if target_sid_norm and s_sid == target_sid_norm and s_scids == target_scids:
+                    return svc
+            if target_name:
+                t_low = target_name.lower()
+                for svc in svcs:
+                    lbl = str(svc.get("label") or svc.get("name") or "").strip().lower()
+                    if lbl == t_low:
+                        return svc
+            return None
+
+        self._tuning_hold_until = time.time() + 14.0
+        live_st = self._send_api("status", method="GET", timeout=1.5)
+        if aborted():
+            return False
+        live_ch = str(live_st.get("channel") or "").strip().upper() if isinstance(live_st, dict) else ""
+
+        # 1. Kanal explizit tunen, falls AbracaDABra live auf anderem Kanal steht (nie auf lokalen Cache verlassen!)
+        if target_ch and live_ch != target_ch:
+            logging.info(f"DAB+ Kanalwechsel: '{live_ch or '--'}' -> '{target_ch}' fuer {target_name or target_sid_norm}")
+            self.dab_time_str = ""
+            tune_ok = False
+            for _ in range(3):
+                if aborted():
+                    return False
+                res = self._send_api("tune", {"channel": target_ch}, timeout=3.0)
+                if res and res.get("ok"):
+                    tune_ok = True
+                    break
+                time.sleep(0.5)
+            if not tune_ok:
+                logging.warning(f"DAB+ /api/tune fuer Kanal {target_ch} fehlgeschlagen")
+            time.sleep(0.6)
+
+        # 2. Aktiv auf FIC / Service-Liste des Zielkanals warten (bis max. ~11s)
+        matched_svc = None
+        deadline = time.monotonic() + 11.0
+        while time.monotonic() < deadline:
+            if aborted():
+                return False
+            st_obj = self._send_api("status", method="GET", timeout=1.5)
+            if isinstance(st_obj, dict):
+                st_ch = str(st_obj.get("channel") or "").strip().upper()
+                if not target_ch or not st_ch or st_ch == target_ch:
+                    svc = find_matching_svc(st_obj)
+                    if svc is not None:
+                        matched_svc = svc
+                        break
+            time.sleep(0.4)
+
+        if aborted():
+            return False
+
+        req_sid = matched_svc.get("sid") if matched_svc else raw_sid
+        req_scids = int(matched_svc.get("scids", target_scids)) if matched_svc else target_scids
+        req_sid_norm = self._norm_sid(req_sid)
+
+        # 3. Service explizit auswaehlen (erst sobald er im Ensemble bekannt ist)
+        selected = False
+        for _ in range(5):
+            if aborted():
+                return False
+            res = self._send_api("service", {"sid": req_sid, "scids": req_scids}, timeout=2.0)
+            if res and res.get("ok"):
+                selected = True
+                break
+            time.sleep(0.6)
+
+        # 4. Nach Boot/Moduswechsel verifizieren (faengt CLI-Startsender-Race ab)
+        if verify_after_boot and not aborted():
+            for _ in range(5):
+                time.sleep(0.6)
+                if aborted():
+                    return False
+                st_chk = self._send_api("status", method="GET", timeout=1.5)
+                if not isinstance(st_chk, dict):
+                    continue
+                st_ch = str(st_chk.get("channel") or "").strip().upper()
+                cur = st_chk.get("current") or {}
+                cur_sid = self._norm_sid(cur.get("sid"))
+                if target_ch and st_ch and st_ch != target_ch:
+                    self._send_api("tune", {"channel": target_ch}, timeout=3.0)
+                    time.sleep(1.2)
+                    continue
+                if cur_sid == req_sid_norm:
+                    if st_chk.get("isPlaying") or cur.get("label"):
+                        selected = True
+                        break
+                elif find_matching_svc(st_chk) is not None:
+                    logging.info(f"DAB+ Re-Select nach Start-Race: {target_name or req_sid}")
+                    self._send_api("service", {"sid": req_sid, "scids": req_scids}, timeout=2.0)
+
+        self._tuning_hold_until = time.time() + 1.5
+        return selected
+
     def _tune_station(self, station):
         logging.info(f"Wechsle Sender: {station['name']}")
         self.live_station_name = station["name"]
         self.standby_station = dict(station)
         self._save_state()
-        self._tuning_hold_until = time.time() + 4.5
+        self._tuning_hold_until = time.time() + 14.0
         self.current_dls = f"{station['name']} - Lade Radiotext..."
         self.dls_scroll_pos = 0
+        self._tune_seq += 1
+        seq = self._tune_seq
 
-        def worker():
-            target_ch = station.get("channel")
-            sid = station.get("sid") or station.get("id")
-            scids = int(station.get("scids", 0))
-            if target_ch and target_ch != self.station_info.get("channel"):
-                self.dab_time_str = ""
-                self._send_api("tune", {"channel": target_ch}, timeout=3.0)
-                time.sleep(1.8)
-            for _ in range(4):
-                res = self._send_api("service", {"sid": sid, "scids": scids}, timeout=2.0)
-                if res and res.get("ok"):
-                    break
-                time.sleep(0.7)
-
-        threading.Thread(target=worker, daemon=True).start()
+        threading.Thread(
+            target=self._tune_station_sync,
+            args=(dict(station), seq, False),
+            daemon=True,
+        ).start()
 
     def _start_dab_scan(self):
         logging.info("Starte DAB+ Sendersuchlauf ueber Band III...")
