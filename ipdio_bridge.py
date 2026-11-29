@@ -238,12 +238,12 @@ class HD44780LCD:
         self.d5 = d5
         self.d6 = d6
         self.d7 = d7
+        self._lock = threading.RLock()
         self._row_cache = ["", ""]
         self._signal_level = None
 
         GPIO.setup([self.rs, self.e, self.d4, self.d5, self.d6, self.d7], GPIO.OUT)
-        self._init_lcd()
-        self._load_custom_characters()
+        self.reinit()
 
     def _pulse_enable(self):
         GPIO.output(self.e, False)
@@ -261,25 +261,35 @@ class HD44780LCD:
         self._pulse_enable()
 
     def send_byte(self, value, is_data=False):
-        GPIO.output(self.rs, is_data)
-        self._write_4bits(value >> 4)
-        self._write_4bits(value & 0x0F)
+        with self._lock:
+            GPIO.output(self.rs, is_data)
+            self._write_4bits(value >> 4)
+            self._write_4bits(value & 0x0F)
 
     def _init_lcd(self):
-        time.sleep(0.05)
-        GPIO.output(self.rs, False)
-        self._write_4bits(0x03)
-        time.sleep(0.005)
-        self._write_4bits(0x03)
-        time.sleep(0.005)
-        self._write_4bits(0x03)
-        time.sleep(0.001)
-        self._write_4bits(0x02)
+        with self._lock:
+            time.sleep(0.05)
+            GPIO.output(self.rs, False)
+            self._write_4bits(0x03)
+            time.sleep(0.005)
+            self._write_4bits(0x03)
+            time.sleep(0.005)
+            self._write_4bits(0x03)
+            time.sleep(0.001)
+            self._write_4bits(0x02)
 
-        self.send_byte(0x28)  # 2 Zeilen, 5x8 Font
-        self.send_byte(0x0C)  # Display Ein, Cursor Aus
-        self.send_byte(0x06)  # Auto-Increment
-        self.clear()
+            self.send_byte(0x28)  # 2 Zeilen, 5x8 Font
+            self.send_byte(0x0C)  # Display Ein, Cursor Aus
+            self.send_byte(0x06)  # Auto-Increment
+            self.clear()
+
+    def reinit(self):
+        """Synchronisiert das 4-Bit HD44780 LCD sauber neu (verhindert Zeichensalat nach Standby/EMI)."""
+        with self._lock:
+            self._row_cache = ["", ""]
+            self._signal_level = None
+            self._init_lcd()
+            self._load_custom_characters()
 
     SIGNAL_GLYPHS = {
         1: [0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x10, 0x00],  # Stufe 1 (1 Balken links)
@@ -297,53 +307,58 @@ class HD44780LCD:
     }
 
     def _load_custom_characters(self):
-        custom_chars = [
-            [0x0A, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x00],  # 0: ä
-            self.SIGNAL_GLYPHS[5],                             # 1: Signal (DAB Balken oder WLAN Faecher)
-            [0x0A, 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x00],  # 2: Ä
-            [0x0A, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 3: Ö
-            [0x0A, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 4: Ü
-            [0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 5: ö
-            [0x0A, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D, 0x00],  # 6: ü
-            [0x0E, 0x11, 0x11, 0x16, 0x11, 0x11, 0x16, 0x10],  # 7: ß
-        ]
-        self.send_byte(0x40)
-        for char in custom_chars:
-            for byte in char:
-                self.send_byte(byte, is_data=True)
-        self._signal_level = ("dab", 5)
-        self.set_cursor(0, 0)
+        with self._lock:
+            custom_chars = [
+                [0x0A, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F, 0x00],  # 0: ä
+                self.SIGNAL_GLYPHS[5],                             # 1: Signal (DAB Balken oder WLAN Faecher)
+                [0x0A, 0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x00],  # 2: Ä
+                [0x0A, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 3: Ö
+                [0x0A, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 4: Ü
+                [0x0A, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00],  # 5: ö
+                [0x0A, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D, 0x00],  # 6: ü
+                [0x0E, 0x11, 0x11, 0x16, 0x11, 0x11, 0x16, 0x10],  # 7: ß
+            ]
+            self.send_byte(0x40)
+            for char in custom_chars:
+                for byte in char:
+                    self.send_byte(byte, is_data=True)
+            self._signal_level = ("dab", 5)
+            self.set_cursor(0, 0)
 
     def set_signal_level(self, level):
-        lvl = max(1, min(5, int(level)))
-        key = ("dab", lvl)
-        if key == self._signal_level:
-            return
-        self.send_byte(0x48)  # CGRAM Slot 1 (0x40 + 1*8)
-        for byte in self.SIGNAL_GLYPHS[lvl]:
-            self.send_byte(byte, is_data=True)
-        self._signal_level = key
-        self.set_cursor(0, 0)
+        with self._lock:
+            lvl = max(1, min(5, int(level)))
+            key = ("dab", lvl)
+            if key == self._signal_level:
+                return
+            self.send_byte(0x48)  # CGRAM Slot 1 (0x40 + 1*8)
+            for byte in self.SIGNAL_GLYPHS[lvl]:
+                self.send_byte(byte, is_data=True)
+            self._signal_level = key
+            self.set_cursor(0, 0)
 
     def set_wifi_level(self, level):
-        lvl = max(0, min(3, int(level)))
-        key = ("wifi", lvl)
-        if key == self._signal_level:
-            return
-        self.send_byte(0x48)  # CGRAM Slot 1 (0x40 + 1*8)
-        for byte in self.WIFI_GLYPHS[lvl]:
-            self.send_byte(byte, is_data=True)
-        self._signal_level = key
-        self.set_cursor(0, 0)
+        with self._lock:
+            lvl = max(0, min(3, int(level)))
+            key = ("wifi", lvl)
+            if key == self._signal_level:
+                return
+            self.send_byte(0x48)  # CGRAM Slot 1 (0x40 + 1*8)
+            for byte in self.WIFI_GLYPHS[lvl]:
+                self.send_byte(byte, is_data=True)
+            self._signal_level = key
+            self.set_cursor(0, 0)
 
     def clear(self):
-        self._row_cache = ["", ""]
-        self.send_byte(0x01)
-        time.sleep(0.002)
+        with self._lock:
+            self._row_cache = ["", ""]
+            self.send_byte(0x01)
+            time.sleep(0.002)
 
     def set_cursor(self, row, col):
-        offsets = [0x00, 0x40]
-        self.send_byte(0x80 | (offsets[row] + col))
+        with self._lock:
+            offsets = [0x00, 0x40]
+            self.send_byte(0x80 | (offsets[row] + col))
 
     def _to_hd44780_char(self, ch):
         rom_map = {
@@ -396,14 +411,15 @@ class HD44780LCD:
         return ord("?")
 
     def write_line(self, text, row=0):
-        norm = unicodedata.normalize("NFC", text).replace("…", "...")
-        clean = (norm[:16]).ljust(16)
-        if clean == self._row_cache[row]:
-            return
-        self._row_cache[row] = clean
-        self.set_cursor(row, 0)
-        for char in clean:
-            self.send_byte(self._to_hd44780_char(char) if isinstance(char, str) else char, is_data=True)
+        with self._lock:
+            norm = unicodedata.normalize("NFC", text).replace("…", "...")
+            clean = (norm[:16]).ljust(16)
+            if clean == self._row_cache[row]:
+                return
+            self._row_cache[row] = clean
+            self.set_cursor(row, 0)
+            for char in clean:
+                self.send_byte(self._to_hd44780_char(char) if isinstance(char, str) else char, is_data=True)
 
 
 # ==========================================
@@ -715,6 +731,7 @@ class IpdioMiniController:
         self.favorites_web = {k: raw_web_favs.get(k) for k in ("1", "2", "3")}
 
         self.power_on = bool(self.state.get("power_on", True))
+        self._power_transition = False
         self.pwm_brightness.set_percent(self.brightness if self.power_on else 0)
         if not self.power_on:
             self.lcd.clear()
@@ -1456,32 +1473,37 @@ class IpdioMiniController:
 
     def _set_power(self, on, force_mode=None):
         on = bool(on)
-        if on:
-            if force_mode in ("dab", "webradio"):
-                self.source_mode = force_mode
-            self.power_on = True
-            self.pwm_brightness.set_percent(self.brightness)
-            self.ui_mode = "normal"
-            self.show_dab_time = False
-            self.dls_scroll_pos = 0
-            self._save_state()
-            self._apply_runtime_mode()
-            lbl = "WEBRADIO AKTIV" if self.source_mode == "webradio" else "DAB+ S/PDIF 100%"
-            self._show_toast("dnt IPdio mini", lbl, 1.8)
-        else:
-            if self.source_mode == "dab":
-                self._snapshot_dab_station()
-            self.power_on = False
-            self._save_state()
-            self.show_dab_time = False
-            self.dab_time_str = ""
-            self.ui_mode = "normal"
-            self.lcd.write_line("   STANDBY...   ", 0)
-            self.lcd.write_line("                ", 1)
-            time.sleep(0.45)
-            self.pwm_brightness.set_percent(0)
-            self.lcd.clear()
-            self._apply_runtime_mode()
+        self._power_transition = True
+        try:
+            if on:
+                if force_mode in ("dab", "webradio"):
+                    self.source_mode = force_mode
+                self.power_on = True
+                self.pwm_brightness.set_percent(self.brightness)
+                self.lcd.reinit()
+                self.ui_mode = "normal"
+                self.show_dab_time = False
+                self.dls_scroll_pos = 0
+                self._save_state()
+                self._apply_runtime_mode()
+                lbl = "WEBRADIO AKTIV" if self.source_mode == "webradio" else "DAB+ S/PDIF 100%"
+                self._show_toast("dnt IPdio mini", lbl, 1.8)
+            else:
+                if self.source_mode == "dab":
+                    self._snapshot_dab_station()
+                self.power_on = False
+                self._save_state()
+                self.show_dab_time = False
+                self.dab_time_str = ""
+                self.ui_mode = "normal"
+                self.lcd.write_line("   STANDBY...   ", 0)
+                self.lcd.write_line("                ", 1)
+                time.sleep(0.45)
+                self.pwm_brightness.set_percent(0)
+                self.lcd.clear()
+                self._apply_runtime_mode()
+        finally:
+            self._power_transition = False
 
     def _switch_source_mode(self, target_mode):
         if target_mode not in ("dab", "webradio"):
@@ -2524,6 +2546,8 @@ class IpdioMiniController:
     # LCD DARSTELLUNG (2x16)
     # ------------------------------------------
     def _render_lcd(self):
+        if self._power_transition:
+            return
         if not self.power_on:
             # Backlight bleibt im Standby immer 0% (aus)!
             # Nur wenn ein RTL-TCP Client verbunden ist, dezent ohne Backlight anzeigen.
