@@ -51,9 +51,11 @@ STATIC_ICON_MAP = {
 
 MANIFEST_JSON = json.dumps(
     {
+        "id": "/",
         "name": "IPdio DAB Tuner",
         "short_name": "IPdio Tuner",
         "start_url": "/",
+        "scope": "/",
         "display": "standalone",
         "background_color": "#0b1018",
         "theme_color": "#0b1018",
@@ -126,6 +128,12 @@ DAB_STARTING_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="IPdio Tuner">
+<meta name="application-name" content="IPdio Tuner">
+<meta name="theme-color" content="#0b1018">
 <title>IPdio DAB Tuner</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
@@ -184,6 +192,12 @@ STANDBY_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="IPdio Tuner">
+<meta name="application-name" content="IPdio Tuner">
+<meta name="theme-color" content="#0b1018">
 <title>IPdio DAB Tuner · Standby</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
@@ -334,6 +348,12 @@ WEBRADIO_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="IPdio Tuner">
+<meta name="application-name" content="IPdio Tuner">
+<meta name="theme-color" content="#0b1018">
 <title>IPdio DAB Tuner · Webradio</title>
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png?v=2">
