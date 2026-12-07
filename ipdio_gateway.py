@@ -386,6 +386,30 @@ body{margin:0;min-height:100vh;overflow-x:hidden;background:#0b1018;color:#e2e8f
 .pill{flex-shrink:0;white-space:nowrap;font-size:0.74rem;font-weight:600;padding:3px 9px;border-radius:999px;background:#1b2636;color:#94a3b8;border:1px solid rgba(148,163,184,0.18);}
 .pill.live{background:rgba(34,197,94,.14);color:#4ade80;border-color:rgba(34,197,94,.38);}
 .pill.buf{background:rgba(250,204,21,.14);color:#fde047;border-color:rgba(250,204,21,.35);}
+.head-badges{display:flex;align-items:center;gap:7px;flex-wrap:wrap;justify-content:flex-end;}
+.wx-wrap{position:relative;display:inline-flex;align-items:center;}
+.pill.wx{appearance:none;display:inline-flex;align-items:center;gap:6px;cursor:pointer;background:rgba(56,189,248,.10);color:#bae6fd;border:1px solid rgba(56,189,248,.30);font-variant-numeric:tabular-nums;transition:background .15s ease,border-color .15s ease;}
+.pill.wx:hover,.pill.wx[aria-expanded="true"]{background:rgba(56,189,248,.18);border-color:rgba(56,189,248,.55);color:#f0f9ff;}
+.wx-dot{width:6px;height:6px;border-radius:50%;background:#38bdf8;flex-shrink:0;display:none;}
+.wx-dot.on{display:inline-block;animation:wxPulse 1.3s ease-in-out infinite;}
+@keyframes wxPulse{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(56,189,248,.65);}50%{opacity:.45;box-shadow:0 0 0 4px rgba(56,189,248,0);}}
+.wx-tip{display:none;position:absolute;top:calc(100% + 8px);right:0;z-index:200;width:min(330px,calc(100vw - 32px));background:#0c131d;border:1px solid rgba(56,189,248,.34);border-radius:12px;padding:11px 12px;box-shadow:0 16px 40px rgba(0,0,0,.62);text-align:left;color:#e2e8f0;}
+.wx-tip.open{display:block;}
+.wx-tip-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;}
+.wx-tip-title{font-size:0.78rem;font-weight:700;color:#7dd3fc;letter-spacing:.02em;}
+.wx-tip-meta{font-size:0.71rem;color:#94a3b8;margin-bottom:8px;line-height:1.35;}
+.wx-list{display:flex;flex-direction:column;gap:5px;max-height:220px;overflow-y:auto;}
+.wx-item{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:5px 7px;border-radius:7px;background:#131d2b;border:1px solid rgba(148,163,184,.12);font-size:0.74rem;line-height:1.3;}
+.wx-item.excl{background:rgba(15,23,36,.65);border-color:rgba(248,113,113,.18);color:#94a3b8;}
+.wx-item-l{display:flex;align-items:flex-start;gap:6px;min-width:0;flex:1;}
+.wx-ind{width:7px;height:7px;border-radius:50%;margin-top:4px;flex-shrink:0;background:#4ade80;}
+.wx-item.excl .wx-ind{background:#f59e0b;}
+.wx-lbl{font-weight:600;color:#f1f5f9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.wx-item.excl .wx-lbl{color:#94a3b8;}
+.wx-rsn{font-size:0.68rem;color:#fbbf24;margin-top:1px;}
+.wx-val{flex-shrink:0;white-space:nowrap;font-weight:600;font-variant-numeric:tabular-nums;color:#e2e8f0;}
+.wx-item.excl .wx-val{text-decoration:line-through;color:#64748b;}
+.wx-foot{margin-top:8px;padding-top:7px;border-top:1px solid rgba(148,163,184,.12);font-size:0.69rem;color:#64748b;display:flex;justify-content:space-between;gap:8px;}
 
 .np-row{display:flex;align-items:center;gap:16px;min-width:0;}
 .logo-box{width:76px;height:76px;border-radius:12px;background:#0e1520;border:1px solid rgba(148,163,184,0.18);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;}
@@ -408,10 +432,17 @@ body{margin:0;min-height:100vh;overflow-x:hidden;background:#0b1018;color:#e2e8f
 audio{display:block;width:100%;max-width:100%;min-width:0;height:40px;margin-top:6px;border-radius:8px;outline:none;}
 
 .list{display:flex;flex-direction:column;gap:8px;min-width:0;}
-.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;background:#0e1520;border:1px solid rgba(148,163,184,0.12);border-radius:10px;transition:border-color .15s ease;min-width:0;}
+.row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;background:#0e1520;border:1px solid rgba(148,163,184,0.12);border-radius:10px;transition:border-color .15s ease,opacity .15s ease;min-width:0;position:relative;}
 .row.active{border-color:#38bdf8;background:#122033;}
+.row.dragging{opacity:0.42;border-color:#38bdf8;background:#16253a;}
+.row.drop-before{box-shadow:0 -3px 0 0 #38bdf8;}
+.row.drop-after{box-shadow:0 3px 0 0 #38bdf8;}
 .row-left{display:flex;align-items:center;gap:10px;min-width:0;flex:1;}
-.row-idx{font-size:0.76rem;color:#64748b;width:22px;text-align:right;font-variant-numeric:tabular-nums;flex-shrink:0;}
+.row-grip{display:inline-flex;align-items:center;gap:3px;padding:5px 6px 5px 4px;margin-left:-4px;border-radius:7px;cursor:grab;user-select:none;-webkit-user-select:none;touch-action:none;color:#64748b;flex-shrink:0;transition:background .12s ease,color .12s ease;}
+.row-grip:hover{background:rgba(56,189,248,.14);color:#bae6fd;}
+.row-grip:active{cursor:grabbing;background:rgba(56,189,248,.22);color:#fff;}
+.grip-dots{font-size:0.78rem;line-height:1;letter-spacing:-2px;opacity:0.65;}
+.row-idx{font-size:0.78rem;font-weight:700;min-width:18px;text-align:right;font-variant-numeric:tabular-nums;}
 .row-icon{width:34px;height:34px;border-radius:8px;background:#151f2e;border:1px solid rgba(148,163,184,0.14);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;font-size:0.8rem;font-weight:700;color:#38bdf8;}
 .row-icon img{width:100%;height:100%;object-fit:contain;}
 .row-text{min-width:0;flex:1;}
@@ -439,9 +470,31 @@ audio{display:block;width:100%;max-width:100%;min-width:0;height:40px;margin-top
 .sel-offset:hover{background:#23324a;color:#fff;}
 .sel-offset.att{border-color:rgba(251,191,36,0.48);color:#fde68a;background:rgba(120,53,15,0.32);}
 .btn-sep{width:1px;height:18px;background:rgba(148,163,184,0.2);margin:0 3px;}
-.btn.icon{padding:5px 8px;color:#94a3b8;}
+.btn.icon{padding:5px 8px;color:#94a3b8;display:inline-flex;align-items:center;justify-content:center;}
+.btn.edit{border-color:rgba(56,189,248,.28);color:#93c5fd;padding:5px 8px;}
+.btn.edit:hover{background:#0369a1;border-color:#38bdf8;color:#fff;}
 .btn.del{border-color:rgba(248,113,113,.3);color:#fca5a5;padding:5px 9px;}
 .btn.del:hover{background:#7f1d1d;color:#fff;}
+
+.drag-ghost{position:fixed;z-index:500;pointer-events:none;display:none;align-items:center;gap:8px;padding:7px 12px;border-radius:10px;background:rgba(15,25,40,0.95);border:1px solid #38bdf8;color:#f8fafc;font-size:0.84rem;font-weight:700;box-shadow:0 12px 30px rgba(0,0,0,.55);max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.drag-ghost.on{display:inline-flex;}
+
+.modal-bg{position:fixed;inset:0;z-index:400;background:rgba(5,10,18,.72);backdrop-filter:blur(4px);display:none;align-items:center;justify-content:center;padding:16px;}
+.modal-bg.open{display:flex;}
+.modal{width:100%;max-width:480px;background:#131b26;border:1px solid rgba(56,189,248,.34);border-radius:14px;padding:18px;box-shadow:0 20px 50px rgba(0,0,0,.65);}
+.modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px;}
+.modal-title{margin:0;font-size:0.98rem;font-weight:700;color:#f8fafc;}
+.modal-body{display:flex;flex-direction:column;gap:12px;}
+.field{display:flex;flex-direction:column;gap:5px;}
+.field label{font-size:0.74rem;font-weight:600;text-transform:uppercase;letter-spacing:.05em;color:#94a3b8;}
+.field input{width:100%;}
+.edit-top{display:flex;align-items:center;gap:12px;}
+.edit-prev{width:48px;height:48px;border-radius:10px;background:#0e1520;border:1px solid rgba(148,163,184,0.22);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;font-size:1rem;font-weight:800;color:#38bdf8;}
+.edit-prev img{width:100%;height:100%;object-fit:contain;}
+.fav-row{display:flex;gap:6px;align-items:center;}
+.fav-row input{flex:1;min-width:0;}
+.modal-err{font-size:0.78rem;color:#fca5a5;min-height:1.1em;}
+.modal-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:6px;}
 
 .search-bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;}
 input,select{max-width:100%;background:#0e1520;border:1px solid rgba(148,163,184,0.24);color:#f8fafc;padding:8px 11px;border-radius:9px;font-size:0.88rem;outline:none;}
@@ -471,7 +524,15 @@ input:focus,select:focus{border-color:#38bdf8;}
     <div class="card">
       <div class="card-head">
         <h2 class="card-title">Aktueller Sender (Tuner &middot; S/PDIF)</h2>
-        <span id="npStatus" class="pill">Bereit</span>
+        <div class="head-badges">
+          <div class="wx-wrap" id="wxWrap" style="display:none;" onmouseenter="setWxHover(true)" onmouseleave="setWxHover(false)">
+            <button type="button" id="wxBtn" class="pill wx" onclick="toggleWxTip(event)" aria-expanded="false" aria-controls="wxTip" title="ISM 433 MHz Au&szlig;ensensoren (Klick f&uuml;r Details)">
+              <span id="wxDot" class="wx-dot"></span><span id="wxText">433 MHz</span>
+            </button>
+            <div id="wxTip" class="wx-tip" role="dialog" aria-label="433 MHz Wettersensoren"></div>
+          </div>
+          <span id="npStatus" class="pill">Bereit</span>
+        </div>
       </div>
       <div class="np-row">
         <div class="logo-box" id="npLogo"><span class="logo-fallback">WEB</span></div>
@@ -542,13 +603,185 @@ input:focus,select:focus{border-color:#38bdf8;}
   </div>
 </div>
 
+<div id="dragGhost" class="drag-ghost" aria-hidden="true"></div>
+
+<div id="editModal" class="modal-bg" role="dialog" aria-modal="true" aria-labelledby="editModalTitle" onclick="if(event.target===this)closeEditModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <h3 class="modal-title" id="editModalTitle">Sender bearbeiten</h3>
+      <button type="button" class="btn icon" onclick="closeEditModal()" aria-label="Schlie&szlig;en">&times;</button>
+    </div>
+    <form class="modal-body" onsubmit="saveEditStation(event)">
+      <div class="edit-top">
+        <div id="editIconPrev" class="edit-prev">WEB</div>
+        <div class="field" style="flex:1;min-width:0;">
+          <label for="editName">Sendername</label>
+          <input type="text" id="editName" maxlength="64" required oninput="updateEditIconPreview()">
+        </div>
+      </div>
+      <div class="field">
+        <label for="editUrl">Stream-URL</label>
+        <input type="url" id="editUrl" placeholder="https://... (MP3, AAC, FLAC, OGG, M3U, PLS)" required>
+      </div>
+      <div class="field">
+        <label for="editFavicon">Icon-URL (optional)</label>
+        <div class="fav-row">
+          <input type="url" id="editFavicon" placeholder="https://.../logo.png (leer = Initialen)" oninput="updateEditIconPreview()">
+          <button type="button" class="btn" onclick="clearEditFavicon()" title="Icon entfernen">Leeren</button>
+        </div>
+      </div>
+      <div id="editErr" class="modal-err"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" onclick="closeEditModal()">Abbrechen</button>
+        <button type="submit" id="editSaveBtn" class="btn-primary">Speichern</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <script>
 let stateData = null;
 let lastStationsJson = '';
 let browserPlayKey = '';
 let lastSearchItems = [];
+let wxPinned = false;
+let wxHover = false;
+let dragState = null;
+let editingStationId = '';
+
+const PENCIL_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
 
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+function updateWxTipVisibility(){
+  const tip = document.getElementById('wxTip');
+  const btn = document.getElementById('wxBtn');
+  if(!tip || !btn) return;
+  const open = wxPinned || wxHover;
+  tip.classList.toggle('open', open);
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+function toggleWxTip(ev){
+  if(ev) ev.stopPropagation();
+  wxPinned = !wxPinned;
+  if(!wxPinned) wxHover = false;
+  updateWxTipVisibility();
+}
+function setWxHover(v){
+  if(window.matchMedia && window.matchMedia('(hover: none)').matches) return;
+  wxHover = v;
+  updateWxTipVisibility();
+}
+document.addEventListener('click', (ev)=>{
+  const wrap = document.getElementById('wxWrap');
+  if(wxPinned && wrap && !wrap.contains(ev.target)){
+    wxPinned = false;
+    wxHover = false;
+    updateWxTipVisibility();
+  }
+});
+document.addEventListener('keydown', (ev)=>{
+  if(ev.key === 'Escape'){
+    if(editingStationId){
+      closeEditModal();
+      return;
+    }
+    if(dragState){
+      cancelRowDrag();
+      return;
+    }
+    if(wxPinned || wxHover){
+      wxPinned = false;
+      wxHover = false;
+      updateWxTipVisibility();
+    }
+  }
+});
+
+function fmtTemp(v){
+  if(v === null || v === undefined || Number.isNaN(Number(v))) return '--';
+  return Number(v).toFixed(1).replace('.', ',') + ' °C';
+}
+function fmtAge(ts){
+  if(!ts) return '';
+  const diff = Math.max(0, Math.floor(Date.now()/1000 - ts));
+  if(diff < 60) return 'gerade eben';
+  const mins = Math.floor(diff / 60);
+  if(mins < 60) return 'vor ' + mins + ' Min.';
+  const hrs = Math.floor(mins / 60);
+  return 'vor ' + hrs + ' Std. ' + (mins % 60) + ' Min.';
+}
+
+function renderIsmWeather(wx){
+  const wrap = document.getElementById('wxWrap');
+  const textEl = document.getElementById('wxText');
+  const dotEl = document.getElementById('wxDot');
+  const tipEl = document.getElementById('wxTip');
+  if(!wrap || !textEl || !dotEl || !tipEl) return;
+
+  if(!wx || !wx.available){
+    wrap.style.display = 'none';
+    return;
+  }
+  const hasVal = (wx.tempC !== null && wx.tempC !== undefined);
+  if(!hasVal && !wx.scanning && !(wx.totalSensors > 0)){
+    wrap.style.display = 'none';
+    return;
+  }
+
+  wrap.style.display = 'inline-flex';
+  dotEl.className = 'wx-dot' + (wx.scanning ? ' on' : '');
+
+  if(hasVal){
+    const parts = [fmtTemp(wx.tempC)];
+    if(wx.humidity !== null && wx.humidity !== undefined) parts.push(wx.humidity + '%');
+    const cnt = wx.usedTempCount || 0;
+    textEl.textContent = parts.join(' · ') + (cnt > 0 ? (' (' + cnt + ')') : '');
+  }else if(wx.scanning){
+    textEl.textContent = '433 MHz Scan…';
+  }else{
+    textEl.textContent = '433 MHz · --';
+  }
+
+  const metaParts = [];
+  if(wx.scanning){
+    metaParts.push('Scannt 433,92 MHz… ' + (wx.scanElapsedSec || 0) + '/' + (wx.scanDurationSec || 180) + ' s');
+  }else{
+    const age = fmtAge(wx.updatedAt);
+    if(age) metaParts.push('Stand: ' + age);
+    if(wx.nextScanInSec > 0){
+      const nm = Math.max(1, Math.ceil(wx.nextScanInSec / 60));
+      metaParts.push('nächster Scan in ' + nm + ' Min.');
+    }
+  }
+
+  const sensors = Array.isArray(wx.sensors) ? wx.sensors : [];
+  let listHtml = '';
+  if(sensors.length){
+    listHtml = '<div class="wx-list">' + sensors.map(s=>{
+      const vParts = [];
+      if(s.tempC !== null && s.tempC !== undefined) vParts.push(fmtTemp(s.tempC));
+      if(s.humidity !== null && s.humidity !== undefined) vParts.push(s.humidity + '%');
+      const rsnHtml = (!s.used && s.reason) ? ('<div class="wx-rsn">' + esc(s.reason) + '</div>')
+        : (s.used && !s.humUsed && s.reason ? ('<div class="wx-rsn">' + esc(s.reason) + '</div>') : '');
+      return '<div class="wx-item' + (s.used ? '' : ' excl') + '">'
+        + '<div class="wx-item-l"><span class="wx-ind"></span><div style="min-width:0;">'
+        + '<div class="wx-lbl">' + esc(s.label) + '</div>' + rsnHtml
+        + '</div></div>'
+        + '<div class="wx-val">' + esc(vParts.join(' · ') || '--') + '</div>'
+        + '</div>';
+    }).join('') + '</div>';
+  }else{
+    listHtml = '<div class="wx-tip-meta" style="margin-bottom:0;">Lauscht 3 Min. auf 433,92-MHz-Wettersensoren in der Umgebung&hellip;</div>';
+  }
+
+  const exclTxt = (wx.excludedCount > 0) ? (wx.excludedCount + ' gefiltert') : 'alle plausibel';
+  tipEl.innerHTML = '<div class="wx-tip-head"><span class="wx-tip-title">ISM 433 MHz &middot; Au&szlig;enmittel</span>'
+    + '<span style="font-size:0.7rem;color:#94a3b8;">' + (wx.usedTempCount || 0) + '/' + (wx.totalSensors || 0) + ' aktiv</span></div>'
+    + '<div class="wx-tip-meta">' + esc(metaParts.join(' · ') || 'Hintergrund-Scan im Webradio-Modus') + '</div>'
+    + listHtml
+    + '<div class="wx-foot"><span>Median-Ausrei&szlig;erfilter aktiv</span><span>' + esc(exclTxt) + '</span></div>';
+}
 
 async function switchMode(mode){
   document.querySelectorAll('.nav-btns button').forEach(b=>b.disabled=true);
@@ -648,15 +881,198 @@ async function setOffsetByIdx(idx, val){
   pollStatus();
 }
 
-async function moveByIdx(idx, delta){
+function isHttpUrl(u){
+  const s = String(u || '').trim().toLowerCase();
+  return s.startsWith('http://') || s.startsWith('https://');
+}
+
+function editPrevFallback(img){
+  const p = img.parentElement;
+  if(p){ p.textContent = p.dataset.initials || 'W'; }
+}
+
+function updateEditIconPreview(){
+  const box = document.getElementById('editIconPrev');
+  if(!box) return;
+  const fav = (document.getElementById('editFavicon').value || '').trim();
+  const name = (document.getElementById('editName').value || 'W').trim();
+  const init = (name || 'W').slice(0,2).toUpperCase();
+  box.dataset.initials = init;
+  if(fav && isHttpUrl(fav)){
+    box.innerHTML = '<img src="'+esc(fav)+'" alt="" onerror="editPrevFallback(this)">';
+  }else{
+    box.textContent = init;
+  }
+}
+
+function clearEditFavicon(){
+  const inp = document.getElementById('editFavicon');
+  if(inp){ inp.value = ''; updateEditIconPreview(); }
+}
+
+function openEditModal(idx){
   const st = stateData && stateData.webradio && stateData.webradio.stations[idx];
   if(!st) return;
-  await fetch('/gateway/webradio/stations',{
-    method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({action:'move', id: st.id, delta})
+  editingStationId = st.id || '';
+  document.getElementById('editName').value = st.name || '';
+  document.getElementById('editUrl').value = st.url || '';
+  document.getElementById('editFavicon').value = st.favicon || '';
+  document.getElementById('editErr').textContent = '';
+  document.getElementById('editSaveBtn').disabled = false;
+  updateEditIconPreview();
+  document.getElementById('editModal').classList.add('open');
+  setTimeout(()=>{ const u = document.getElementById('editUrl'); if(u) u.focus(); }, 40);
+}
+
+function closeEditModal(){
+  editingStationId = '';
+  document.getElementById('editModal').classList.remove('open');
+}
+
+async function saveEditStation(ev){
+  ev.preventDefault();
+  if(!editingStationId) return;
+  const name = document.getElementById('editName').value.trim();
+  const url = document.getElementById('editUrl').value.trim();
+  const favicon = document.getElementById('editFavicon').value.trim();
+  const errEl = document.getElementById('editErr');
+  const saveBtn = document.getElementById('editSaveBtn');
+  if(!name || !isHttpUrl(url)){
+    errEl.textContent = 'Bitte gültigen Sendernamen und eine http(s):// Stream-URL angeben.';
+    return;
+  }
+  if(favicon && !isHttpUrl(favicon)){
+    errEl.textContent = 'Die Icon-URL muss mit http:// oder https:// beginnen (oder leer bleiben).';
+    return;
+  }
+  errEl.textContent = '';
+  saveBtn.disabled = true;
+  try{
+    const r = await fetch('/gateway/webradio/stations',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'edit', id: editingStationId, name, url, favicon})
+    });
+    const res = await r.json();
+    if(!r.ok || !res.ok){
+      errEl.textContent = 'Speichern fehlgeschlagen (' + (res.error || r.status) + ').';
+      saveBtn.disabled = false;
+      return;
+    }
+    closeEditModal();
+    lastStationsJson = '';
+    pollStatus();
+  }catch(e){
+    errEl.textContent = 'Verbindungsfehler beim Speichern.';
+    saveBtn.disabled = false;
+  }
+}
+
+function clearDragIndicators(){
+  document.querySelectorAll('#myList .row').forEach(r=>{
+    r.classList.remove('dragging', 'drop-before', 'drop-after');
   });
+  const ghost = document.getElementById('dragGhost');
+  if(ghost) ghost.classList.remove('on');
+}
+
+function computeInsertSlot(clientY){
+  const rows = Array.from(document.querySelectorAll('#myList .row'));
+  for(let i = 0; i < rows.length; i++){
+    const rect = rows[i].getBoundingClientRect();
+    if(clientY < rect.top + rect.height / 2) return i;
+  }
+  return rows.length;
+}
+
+function updateDragVisual(clientX, clientY){
+  if(!dragState) return;
+  const rows = Array.from(document.querySelectorAll('#myList .row'));
+  const slot = computeInsertSlot(clientY);
+  dragState.insertSlot = slot;
+  rows.forEach(r=>r.classList.remove('drop-before', 'drop-after'));
+  if(slot !== dragState.fromIdx && slot !== dragState.fromIdx + 1){
+    if(slot < rows.length) rows[slot].classList.add('drop-before');
+    else if(rows.length) rows[rows.length - 1].classList.add('drop-after');
+  }
+  const ghost = document.getElementById('dragGhost');
+  if(ghost){
+    const gx = Math.min(window.innerWidth - 200, Math.max(12, clientX + 14));
+    const gy = Math.min(window.innerHeight - 44, Math.max(12, clientY - 18));
+    ghost.style.left = gx + 'px';
+    ghost.style.top = gy + 'px';
+  }
+  if(clientY < 72) window.scrollBy(0, -10);
+  else if(clientY > window.innerHeight - 72) window.scrollBy(0, 10);
+}
+
+function onDragPointerMove(ev){
+  if(!dragState || ev.pointerId !== dragState.pointerId) return;
+  ev.preventDefault();
+  updateDragVisual(ev.clientX, ev.clientY);
+}
+
+async function finishRowDrag(ev){
+  if(!dragState || ev.pointerId !== dragState.pointerId) return;
+  const ds = dragState;
+  dragState = null;
+  window.removeEventListener('pointermove', onDragPointerMove);
+  window.removeEventListener('pointerup', finishRowDrag);
+  window.removeEventListener('pointercancel', cancelRowDrag);
+  clearDragIndicators();
+
+  const stations = (stateData && stateData.webradio && stateData.webradio.stations) || [];
+  if(ds.fromIdx < 0 || ds.fromIdx >= stations.length) return;
+  const slot = ds.insertSlot;
+  if(slot === null || slot === undefined || slot === ds.fromIdx || slot === ds.fromIdx + 1) return;
+  const toIdx = slot > ds.fromIdx ? (slot - 1) : slot;
+  if(toIdx === ds.fromIdx || toIdx < 0 || toIdx >= stations.length) return;
+
+  const moved = stations.splice(ds.fromIdx, 1)[0];
+  stations.splice(toIdx, 0, moved);
+  lastStationsJson = '';
+  renderMyList();
+
+  try{
+    await fetch('/gateway/webradio/stations',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action:'reorder', id: moved.id, toIndex: toIdx})
+    });
+  }catch(e){}
   pollStatus();
+}
+
+function cancelRowDrag(){
+  if(!dragState) return;
+  dragState = null;
+  window.removeEventListener('pointermove', onDragPointerMove);
+  window.removeEventListener('pointerup', finishRowDrag);
+  window.removeEventListener('pointercancel', cancelRowDrag);
+  clearDragIndicators();
+}
+
+function startRowDrag(ev, fromIdx){
+  if(ev.pointerType === 'mouse' && ev.button !== 0) return;
+  const stations = (stateData && stateData.webradio && stateData.webradio.stations) || [];
+  const st = stations[fromIdx];
+  if(!st || stations.length < 2) return;
+  ev.preventDefault();
+
+  const rows = Array.from(document.querySelectorAll('#myList .row'));
+  if(rows[fromIdx]) rows[fromIdx].classList.add('dragging');
+  dragState = {pointerId: ev.pointerId, fromIdx, insertSlot: fromIdx};
+
+  const ghost = document.getElementById('dragGhost');
+  if(ghost){
+    ghost.textContent = (fromIdx + 1) + ' · ' + (st.name || 'Sender');
+    ghost.classList.add('on');
+  }
+  updateDragVisual(ev.clientX, ev.clientY);
+
+  window.addEventListener('pointermove', onDragPointerMove, {passive: false});
+  window.addEventListener('pointerup', finishRowDrag);
+  window.addEventListener('pointercancel', cancelRowDrag);
 }
 
 async function removeByIdx(idx){
@@ -713,9 +1129,10 @@ function renderMyList(){
       : esc((st.name||'W').slice(0,2).toUpperCase());
     const offLvl = Math.max(0, Math.min(5, parseInt(st.volOffset, 10) || 0));
     const offOpts = OFFSET_STEPS.map(o=>'<option value="'+o.lvl+'"'+(o.lvl===offLvl?' selected':'')+'>'+o.label+'</option>').join('');
-    return '<div class="row'+(isTuned?' active':'')+'">'
+    return '<div class="row'+(isTuned?' active':'')+'" data-idx="'+idx+'">'
       + '<div class="row-left">'
-      + '<div class="row-idx">'+(idx+1)+'</div>'
+      + '<div class="row-grip" title="Anfassen &amp; ziehen zum Verschieben" aria-label="Sender '+(idx+1)+' verschieben" onpointerdown="startRowDrag(event,'+idx+')">'
+      + '<span class="grip-dots" aria-hidden="true">&#x22EE;&#x22EE;</span><span class="row-idx">'+(idx+1)+'</span></div>'
       + '<div class="row-icon">'+iconHtml+'</div>'
       + '<div class="row-text"><div class="row-name">'+esc(st.name)+'</div><div class="row-sub">'+esc(meta||st.url)+'</div></div>'
       + '</div>'
@@ -724,8 +1141,7 @@ function renderMyList(){
       + '<button type="button" class="btn play'+(isPlaying?' on':'')+'" onclick="playByIdx('+idx+')">'+(isPlaying?'Playing':'Play')+'</button>'
       + '<select class="sel-offset'+(offLvl>0?' att':'')+'" title="Volume-Offset (Pegelabsenkung 0 bis -12 dB)" aria-label="Volume-Offset" onchange="setOffsetByIdx('+idx+',this.value)">'+offOpts+'</select>'
       + '<span class="btn-sep"></span>'
-      + '<button type="button" class="btn icon" title="Nach oben" onclick="moveByIdx('+idx+',-1)">&uarr;</button>'
-      + '<button type="button" class="btn icon" title="Nach unten" onclick="moveByIdx('+idx+',1)">&darr;</button>'
+      + '<button type="button" class="btn icon edit" title="Bearbeiten (Name, Stream-URL, Icon)" aria-label="Sender bearbeiten" onclick="openEditModal('+idx+')">'+PENCIL_SVG+'</button>'
       + '<button type="button" class="btn del" title="Entfernen" onclick="removeByIdx('+idx+')">&times;</button>'
       + '</div></div>';
   }).join('');
@@ -827,9 +1243,10 @@ async function pollStatus(){
     document.getElementById('npBitrate').textContent = brParts.join(' · ') || '--';
     const curOff = cur ? (parseInt(cur.volOffset, 10) || 0) : 0;
     document.getElementById('npOut').textContent = formatOutputText(curOff, wr);
+    renderIsmWeather(st.ismWeather || null);
 
     const listSig = JSON.stringify({s: wr.stations, f: wr.favorites, c: cur && cur.id, u: cur && cur.url, o: curOff});
-    if(listSig !== lastStationsJson){
+    if(!dragState && listSig !== lastStationsJson){
       lastStationsJson = listSig;
       renderMyList();
       if(lastSearchItems.length) renderSearchResults();
@@ -954,6 +1371,7 @@ async def handle_gw_status(request: web.Request) -> web.Response:
             "lastStationName": "",
             "rtlTcp": {"active": False, "port": 1234, "clientIp": ""},
             "webradio": {"playing": False, "buffering": False, "current": None, "stations": [], "favorites": {}},
+            "ismWeather": {"available": False, "scanning": False, "sensors": []},
         }
     st["dabReady"] = await _is_dab_ready(session) if (st.get("powerOn") and st.get("mode") == "dab") else False
     return web.json_response(st)

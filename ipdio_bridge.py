@@ -25,8 +25,10 @@ import re
 import time
 import json
 import uuid
+import shutil
 import socket
 import logging
+import statistics
 import subprocess
 import threading
 import unicodedata
@@ -89,6 +91,15 @@ ABRACADABRA_SERVICE = "abracadabra.service"
 RASPDIF_SERVICE = "raspdif.service"
 RTL_TCP_SERVICE = "rtl-tcp-standby.service"
 RTL_TCP_PORT = 1234
+ISM_FREQ = "433.92M"
+ISM_GAIN_DB = os.environ.get("IPDIO_ISM_GAIN", "29.7")
+ISM_SCAN_DURATION_SEC = 180
+ISM_PAUSE_INTERVAL_SEC = 1200
+ISM_INITIAL_DELAY_SEC = 12
+ISM_TEMP_MIN_C = -30.0
+ISM_TEMP_MAX_C = 50.0
+ISM_HUM_MIN = 10.0
+ISM_HUM_MAX = 100.0
 STATE_FILE = "/opt/dab-radio/radio_state.json"
 WEBRADIO_FILE = "/opt/dab-radio/webradio_stations.json"
 MPV_IPC_SOCKET = "/run/ipdio-mpv.sock"
@@ -759,6 +770,387 @@ class MpvRadioPlayer:
 
 
 # ==========================================
+# ISM 433.92 MHz WETTER-SCANNER (WEBRADIO)
+# ==========================================
+class Ism433WeatherScanner:
+    """Nutzt den im Webradio-Modus freien RTL-SDR fuer 3-Minuten ISM-433-MHz-Scans (alle 20 Min.).
+
+    - Dekodiert gaengige 433.92-MHz-Aussentemperatursensoren direkt ueber rtl_433 (-C si -F json).
+    - Filtert unplausible Werte (-30..+50 C, 10..100 % rF), TPMS-Sensoren sowie statistische Ausreisser
+      (z. B. Innenraum-Sensoren) ueber Median/MAD heraus und bildet einen sauberen Mittelwert.
+    - Gibt den RTL-SDR bei Moduswechsel auf DAB+ oder Standby per stop_immediately() sofort frei.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._proc_lock = threading.Lock()
+        self._wake_event = threading.Event()
+        self._shutdown = False
+        self._enabled = False
+        self._abort_scan = False
+        self._scan_active = False
+        self._proc = None
+
+        self.available = bool(shutil.which("rtl_433"))
+        self._scan_started_mono = 0.0
+        self._last_completed_mono = 0.0
+        self._next_scan_mono = 0.0
+        self._has_completed = False
+        self._summary = self._empty_summary()
+
+        self._thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self._thread.start()
+
+    def _empty_summary(self):
+        return {
+            "available": self.available,
+            "scanning": False,
+            "scanElapsedSec": 0,
+            "scanDurationSec": ISM_SCAN_DURATION_SEC,
+            "nextScanInSec": 0,
+            "updatedAt": 0,
+            "tempC": None,
+            "humidity": None,
+            "usedTempCount": 0,
+            "usedHumCount": 0,
+            "totalSensors": 0,
+            "excludedCount": 0,
+            "sensors": [],
+        }
+
+    @staticmethod
+    def _is_number(val):
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    @staticmethod
+    def compute_summary(raw_sensors, updated_at=0):
+        """Deduplizierte Sensoren plausibilisieren, Ausreisser filtern & Mittelwert berechnen."""
+        entries = []
+        for item in raw_sensors.values():
+            temp = item.get("tempC")
+            hum = item.get("humidity")
+            e = {
+                "label": item.get("label", "Sensor"),
+                "tempC": round(float(temp), 1) if Ism433WeatherScanner._is_number(temp) else None,
+                "humidity": int(round(float(hum))) if Ism433WeatherScanner._is_number(hum) else None,
+                "packets": int(item.get("packets", 1)),
+                "tempStatus": "none",
+                "humStatus": "none",
+                "reason": "",
+            }
+            if e["tempC"] is not None:
+                if ISM_TEMP_MIN_C <= e["tempC"] <= ISM_TEMP_MAX_C:
+                    e["tempStatus"] = "ok"
+                else:
+                    e["tempStatus"] = "range"
+                    e["reason"] = "Unplausible Temp."
+            if e["humidity"] is not None:
+                if ISM_HUM_MIN <= e["humidity"] <= ISM_HUM_MAX:
+                    e["humStatus"] = "ok"
+                else:
+                    e["humStatus"] = "range"
+                    if not e["reason"]:
+                        e["reason"] = "Unplausible Feuchte"
+            entries.append(e)
+
+        # 1) Temperatur-Ausreisser per Median/MAD ausschliessen (ab 3 plausiblen Sensoren)
+        plausible_temps = [e["tempC"] for e in entries if e["tempStatus"] == "ok"]
+        if len(plausible_temps) >= 3:
+            med_t = statistics.median(plausible_temps)
+            mad_t = statistics.median([abs(t - med_t) for t in plausible_temps])
+            limit_t = min(8.0, max(4.5, 2.5 * mad_t))
+            for e in entries:
+                if e["tempStatus"] == "ok" and abs(e["tempC"] - med_t) > limit_t:
+                    e["tempStatus"] = "outlier"
+                    e["reason"] = f"Ausreisser (>{limit_t:.1f} C vom Median)"
+
+        # Falls ein Sensor wegen Temperatur ausgeschlossen wurde (z. B. Innensensor/Defekt),
+        # seine Luftfeuchte ebenfalls nicht in den Aussen-Mittelwert einbeziehen.
+        for e in entries:
+            if e["tempStatus"] in ("range", "outlier") and e["humStatus"] == "ok":
+                e["humStatus"] = "outlier"
+
+        # 2) Luftfeuchte-Ausreisser per Median/MAD ausschliessen (ab 3 plausiblen Sensoren)
+        plausible_hums = [e["humidity"] for e in entries if e["humStatus"] == "ok"]
+        if len(plausible_hums) >= 3:
+            med_h = statistics.median(plausible_hums)
+            mad_h = statistics.median([abs(h - med_h) for h in plausible_hums])
+            limit_h = min(30.0, max(20.0, 2.5 * mad_h))
+            for e in entries:
+                if e["humStatus"] == "ok" and abs(e["humidity"] - med_h) > limit_h:
+                    e["humStatus"] = "outlier"
+                    if not e["reason"]:
+                        e["reason"] = f"Feuchte-Abw. >{limit_h:.0f}%"
+
+        used_temps = [e["tempC"] for e in entries if e["tempStatus"] == "ok"]
+        used_hums = [e["humidity"] for e in entries if e["humStatus"] == "ok"]
+
+        sensors_out = []
+        excluded_count = 0
+        for e in entries:
+            used = (e["tempStatus"] == "ok")
+            if not used:
+                excluded_count += 1
+            sensors_out.append({
+                "label": e["label"],
+                "tempC": e["tempC"],
+                "humidity": e["humidity"],
+                "used": used,
+                "humUsed": (e["humStatus"] == "ok"),
+                "reason": e["reason"],
+                "packets": e["packets"],
+            })
+
+        # Zuerst einbezogene Sensoren (alphabetisch), dann ausgefilterte
+        sensors_out.sort(key=lambda s: (0 if s["used"] else 1, s["label"].lower()))
+
+        return {
+            "tempC": round(sum(used_temps) / len(used_temps), 1) if used_temps else None,
+            "humidity": int(round(sum(used_hums) / len(used_hums))) if used_hums else None,
+            "usedTempCount": len(used_temps),
+            "usedHumCount": len(used_hums),
+            "totalSensors": len(sensors_out),
+            "excludedCount": excluded_count,
+            "updatedAt": int(updated_at) if updated_at else 0,
+            "sensors": sensors_out[:24],
+        }
+
+    def set_enabled(self, enabled):
+        if enabled:
+            self.available = bool(shutil.which("rtl_433"))
+            if not self.available:
+                return
+            with self._lock:
+                if self._enabled:
+                    return
+                self._enabled = True
+                self._abort_scan = False
+            self._wake_event.set()
+        else:
+            self.stop_immediately()
+
+    def stop_immediately(self):
+        """Bricht einen laufenden rtl_433-Scan sofort ab und gibt den RTL-SDR frei."""
+        with self._lock:
+            self._enabled = False
+            self._abort_scan = True
+            self._next_scan_mono = 0.0
+        self._wake_event.set()
+
+        with self._proc_lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                logging.info("ISM 433 MHz: Beende laufenden rtl_433-Scan fuer sofortige SDR-Freigabe...")
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.6)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=0.5)
+            except Exception as e:
+                logging.debug(f"ISM 433 MHz terminate Fehler: {e}")
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._scan_active:
+                    break
+            time.sleep(0.03)
+
+    def shutdown(self):
+        with self._lock:
+            self._shutdown = True
+        self.stop_immediately()
+
+    def get_status(self):
+        now_m = time.monotonic()
+        with self._lock:
+            st = dict(self._summary)
+            st["available"] = self.available
+            st["scanning"] = self._scan_active
+            st["scanDurationSec"] = ISM_SCAN_DURATION_SEC
+            if self._scan_active and self._scan_started_mono > 0:
+                st["scanElapsedSec"] = min(ISM_SCAN_DURATION_SEC, max(0, int(now_m - self._scan_started_mono)))
+                st["nextScanInSec"] = 0
+            else:
+                st["scanElapsedSec"] = 0
+                if self._enabled and self._next_scan_mono > now_m:
+                    st["nextScanInSec"] = int(self._next_scan_mono - now_m)
+                else:
+                    st["nextScanInSec"] = 0
+            st["sensors"] = list(self._summary.get("sensors", []))
+            return st
+
+    def _interruptible_sleep(self, seconds):
+        deadline = time.monotonic() + max(0.0, seconds)
+        while True:
+            with self._lock:
+                if self._shutdown or not self._enabled:
+                    return False
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return True
+            self._wake_event.clear()
+            self._wake_event.wait(min(rem, 1.0))
+
+    def _run_single_scan(self):
+        cmd = [
+            "rtl_433",
+            "-f", ISM_FREQ,
+            "-g", str(ISM_GAIN_DB),
+            "-Y", "autolevel",
+            "-Y", "minsnr=4",
+            "-C", "si",
+            "-F", "json",
+            "-T", str(ISM_SCAN_DURATION_SEC),
+        ]
+        raw_sensors = {}
+        proc = None
+        completed_cleanly = False
+
+        with self._proc_lock:
+            with self._lock:
+                if self._shutdown or not self._enabled or self._abort_scan:
+                    return
+                self._scan_active = True
+                self._scan_started_mono = time.monotonic()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                    start_new_session=True,
+                )
+                self._proc = proc
+                logging.info(f"ISM 433 MHz: Starte {ISM_SCAN_DURATION_SEC}s Hintergrund-Scan via rtl_433...")
+            except Exception as e:
+                logging.warning(f"ISM 433 MHz: rtl_433 Start fehlgeschlagen: {e}")
+                with self._lock:
+                    self._scan_active = False
+                    self._scan_started_mono = 0.0
+                return
+
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    with self._lock:
+                        if self._shutdown or not self._enabled or self._abort_scan:
+                            break
+                    line = line.strip()
+                    if not line or not line.startswith("{"):
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if str(data.get("type", "")).upper() == "TPMS":
+                        continue
+                    temp = data.get("temperature_C")
+                    if not self._is_number(temp):
+                        continue
+                    hum = data.get("humidity")
+                    if not self._is_number(hum):
+                        hum = None
+
+                    model = str(data.get("model") or "Sensor").strip()[:28]
+                    sid = data.get("id")
+                    ch = data.get("channel")
+                    key = f"{model}|{sid}|{ch}"
+                    label = model
+                    if sid is not None:
+                        label += f" #{sid}"
+                    if ch is not None and str(ch) != "":
+                        label += f" K{ch}"
+
+                    prev = raw_sensors.get(key)
+                    packets = (prev["packets"] + 1) if prev else 1
+                    raw_sensors[key] = {
+                        "label": label,
+                        "tempC": float(temp),
+                        "humidity": float(hum) if hum is not None else None,
+                        "packets": packets,
+                    }
+
+                    # Beim allerersten Scan Ergebnisse sofort live anzeigen
+                    with self._lock:
+                        if not self._has_completed and not self._abort_scan:
+                            computed = self.compute_summary(raw_sensors, updated_at=int(time.time()))
+                            self._summary.update(computed)
+
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=0.5)
+
+            with self._lock:
+                completed_cleanly = (not self._shutdown and self._enabled and not self._abort_scan)
+        except Exception as e:
+            logging.debug(f"ISM 433 MHz Scan-Fehler: {e}")
+        finally:
+            if proc is not None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            with self._proc_lock:
+                if self._proc is proc:
+                    self._proc = None
+            with self._lock:
+                if completed_cleanly:
+                    self._last_completed_mono = time.monotonic()
+                    if raw_sensors:
+                        computed = self.compute_summary(raw_sensors, updated_at=int(time.time()))
+                        self._summary.update(computed)
+                        self._has_completed = True
+                        logging.info(
+                            f"ISM 433 MHz Scan fertig: {computed['tempC']} C, {computed['humidity']}% "
+                            f"({computed['usedTempCount']}/{computed['totalSensors']} Sensoren genutzt)"
+                        )
+                    else:
+                        logging.info("ISM 433 MHz Scan fertig: keine Wettersensoren empfangen")
+                self._scan_active = False
+                self._scan_started_mono = 0.0
+
+    def _worker_loop(self):
+        while True:
+            with self._lock:
+                if self._shutdown:
+                    return
+                enabled = self._enabled
+                last_done = self._last_completed_mono
+            if not enabled:
+                self._wake_event.clear()
+                self._wake_event.wait(1.0)
+                continue
+
+            now_m = time.monotonic()
+            if last_done > 0:
+                rem = (last_done + ISM_PAUSE_INTERVAL_SEC) - now_m
+                wait_sec = max(ISM_INITIAL_DELAY_SEC, rem)
+            else:
+                wait_sec = ISM_INITIAL_DELAY_SEC
+
+            with self._lock:
+                self._next_scan_mono = time.monotonic() + wait_sec
+
+            if not self._interruptible_sleep(wait_sec):
+                continue
+
+            with self._lock:
+                self._next_scan_mono = 0.0
+                if self._shutdown or not self._enabled:
+                    continue
+
+            self._run_single_scan()
+
+
+# ==========================================
 # DNT IPDIO MINI CONTROLLER DAEMON
 # ==========================================
 class IpdioMiniController:
@@ -847,9 +1239,10 @@ class IpdioMiniController:
         }
         self.mpv = MpvRadioPlayer()
 
-        # Standby RTL-TCP Status
+        # Standby RTL-TCP Status & ISM 433 MHz Hintergrund-Wetterscanner (nur im Webradio)
         self.rtl_tcp_active = False
         self.rtl_tcp_client_ip = ""
+        self.ism_weather = Ism433WeatherScanner()
 
         self._audio_lock = threading.Lock()
         self.snr_db = 18.4
@@ -903,6 +1296,12 @@ class IpdioMiniController:
 
         self.dls_scroll_pos = 0
         self.last_scroll_time = time.time()
+        self._ticker_ctx = None
+        self._ticker_active = ""
+        self._ticker_next = None
+        self._ticker_queue = []
+        self._ticker_pos = 0
+        self._ticker_pending_since = 0.0
         self.last_encoded = (GPIO.input(ENC_A) << 1) | GPIO.input(ENC_B)
         self.enc_lock = threading.Lock()
         self.enc_accum = 0
@@ -1392,7 +1791,8 @@ class IpdioMiniController:
                 self._ensure_independent_bridge_unit()
                 if not self.power_on:
                     self._dab_restore_pending = False
-                    logging.info("Standby: Stoppe Audio (mpv, AbracaDABra & raspdif) und starte rtl-tcp-standby.service")
+                    logging.info("Standby: Stoppe Audio (mpv, AbracaDABra, ISM-433 & raspdif) und starte rtl-tcp-standby.service")
+                    self.ism_weather.stop_immediately()
                     self.mpv.stop()
                     self._run_cmd(["systemctl", "stop", ABRACADABRA_SERVICE], timeout=10)
                     for legacy in ("dabstream.service", "abracadabra-spdif.service"):
@@ -1404,7 +1804,9 @@ class IpdioMiniController:
                     self._poll_rtl_tcp_status()
                     return
 
-                # Aktiv (DAB+ oder Webradio): RTL-TCP stoppen & raspdif ZUERST starten (vor Audioausgabe)!
+                # Aktiv (DAB+ oder Webradio): RTL-TCP stoppen & bei DAB+ ISM-433 sofort abbrechen!
+                if self.source_mode != "webradio":
+                    self.ism_weather.stop_immediately()
                 self._run_cmd(["systemctl", "stop", RTL_TCP_SERVICE], timeout=8)
                 self.rtl_tcp_active = False
                 self.rtl_tcp_client_ip = ""
@@ -1420,6 +1822,8 @@ class IpdioMiniController:
                     logging.info("Modus WEBRADIO: Stoppe AbracaDABra, starte mpv (S/PDIF Auto-Rate)")
                     self._run_cmd(["systemctl", "stop", ABRACADABRA_SERVICE], timeout=10)
                     time.sleep(0.25)
+                    # RTL-SDR ist jetzt frei -> periodischen 433-MHz-Wetterscan (3 Min / 20 Min Pause) freigeben
+                    self.ism_weather.set_enabled(True)
                     if self.current_web_station is None and self.web_stations:
                         self.current_web_idx = 0
                         self.current_web_station = dict(self.web_stations[0])
@@ -1461,6 +1865,7 @@ class IpdioMiniController:
                     return
 
                 # Modus DAB+
+                self.ism_weather.stop_immediately()
                 try:
                     logging.info("Modus DAB+: Stoppe mpv, starte abracadabra.service (S/PDIF 100%)")
                     self.mpv.stop()
@@ -1633,14 +2038,23 @@ class IpdioMiniController:
         client_ip = ""
         if self.rtl_tcp_active:
             rc, out, _ = self._run_cmd(
-                ["ss", "-Htn", "state", "established", f"( sport = :{RTL_TCP_PORT} )"],
+                ["ss", "-Htn", "state", "established", "sport", "=", f":{RTL_TCP_PORT}"],
                 timeout=2,
             )
             if rc == 0 and out:
+                port_suffix = f":{RTL_TCP_PORT}"
                 for line in out.splitlines():
                     parts = line.split()
-                    if len(parts) >= 5:
-                        peer = parts[4]
+                    peer = ""
+                    # Bei 'ss -Htn state established' fehlt die State-Spalte (4 statt 5 Spalten)!
+                    # Deshalb robust die Spalte hinter Local:1234 als Peer nehmen.
+                    for i, tok in enumerate(parts):
+                        if tok.endswith(port_suffix) and i + 1 < len(parts):
+                            peer = parts[i + 1]
+                            break
+                    if not peer and len(parts) >= 4:
+                        peer = parts[3]
+                    if peer:
                         # IPv6-mapped IPv4 ([::ffff:192.168.x.x]:port) oder IPv4:port bereinigen
                         host = peer.rsplit(":", 1)[0].strip("[]")
                         if host.startswith("::ffff:"):
@@ -1741,6 +2155,7 @@ class IpdioMiniController:
                 "stations": self.web_stations,
                 "favorites": self.favorites_web,
             },
+            "ismWeather": self.ism_weather.get_status(),
         }
 
     def _handle_web_stations_cmd(self, payload):
@@ -1821,6 +2236,92 @@ class IpdioMiniController:
             self._save_state()
             return {"ok": True}
 
+        if action == "edit":
+            sid = payload.get("id")
+            target = next((s for s in self.web_stations if s.get("id") == sid), None)
+            if target is None:
+                return {"ok": False, "error": "station_not_found"}
+            raw_name = payload.get("name")
+            name = str(raw_name if raw_name is not None else target.get("name") or "").strip()[:64]
+            url = str(payload.get("url") if payload.get("url") is not None else target.get("url") or "").strip()
+            raw_fav = payload.get("favicon")
+            favicon = str(raw_fav if raw_fav is not None else target.get("favicon") or "").strip()
+            if not name or not url.startswith(("http://", "https://")):
+                return {"ok": False, "error": "invalid_station"}
+            if favicon and not favicon.startswith(("http://", "https://")):
+                return {"ok": False, "error": "invalid_favicon"}
+
+            old_url = target.get("url") or ""
+            url_changed = (url != old_url)
+            target["name"] = name
+            target["url"] = url
+            target["favicon"] = favicon
+
+            fav_changed = False
+            for slot in ("1", "2", "3"):
+                fav = self.favorites_web.get(slot)
+                if isinstance(fav, dict) and (fav.get("id") == sid or (old_url and fav.get("url") == old_url)):
+                    fav["name"] = name
+                    fav["url"] = url
+                    fav["favicon"] = favicon
+                    fav_changed = True
+
+            self._save_web_stations()
+            cur = self.current_web_station
+            is_current = isinstance(cur, dict) and (cur.get("id") == sid or (old_url and cur.get("url") == old_url))
+            retuned = False
+            if is_current:
+                cur["name"] = name
+                cur["url"] = url
+                cur["favicon"] = favicon
+                self._save_state()
+                if url_changed and self.power_on and self.source_mode == "webradio":
+                    gain_db = VOL_OFFSET_DB[self._resolve_web_station_offset(cur)]
+                    self.web_status["buffering"] = True
+                    self.web_status["playing"] = False
+                    self.web_status["icy_title"] = ""
+
+                    def _retune(new_u=url, g=gain_db):
+                        with self._audio_lock:
+                            if self.power_on and self.source_mode == "webradio":
+                                self.mpv.play(new_u, gain_db=g)
+
+                    threading.Thread(target=_retune, daemon=True).start()
+                    retuned = True
+            elif fav_changed:
+                self._save_state()
+
+            logging.info(f"Webradio-Sender bearbeitet: '{name}' (url_changed={url_changed}, retuned={retuned})")
+            return {"ok": True, "station": target, "retuned": retuned}
+
+        if action == "reorder":
+            sid = payload.get("id")
+            if sid is not None and payload.get("toIndex") is not None:
+                idx = next((i for i, s in enumerate(self.web_stations) if s.get("id") == sid), None)
+                if idx is None:
+                    return {"ok": False, "error": "station_not_found"}
+                new_idx = max(0, min(len(self.web_stations) - 1, int(payload.get("toIndex"))))
+                if new_idx != idx:
+                    item = self.web_stations.pop(idx)
+                    self.web_stations.insert(new_idx, item)
+            elif isinstance(payload.get("ids"), list):
+                by_id = {s.get("id"): s for s in self.web_stations}
+                ordered = [by_id[i] for i in payload["ids"] if i in by_id]
+                seen = {s.get("id") for s in ordered}
+                ordered.extend([s for s in self.web_stations if s.get("id") not in seen])
+                self.web_stations = ordered
+            else:
+                return {"ok": False, "error": "invalid_reorder"}
+
+            cur = self.current_web_station
+            if isinstance(cur, dict):
+                for i, s in enumerate(self.web_stations):
+                    if (cur.get("id") and s.get("id") == cur.get("id")) or (cur.get("url") and s.get("url") == cur.get("url")):
+                        self.current_web_idx = i
+                        break
+            self._save_web_stations()
+            return {"ok": True, "stations": self.web_stations}
+
         if action == "move":
             sid = payload.get("id")
             delta = int(payload.get("delta") or 0)
@@ -1830,6 +2331,12 @@ class IpdioMiniController:
                 if new_idx != idx:
                     item = self.web_stations.pop(idx)
                     self.web_stations.insert(new_idx, item)
+                    cur = self.current_web_station
+                    if isinstance(cur, dict):
+                        for i, s in enumerate(self.web_stations):
+                            if (cur.get("id") and s.get("id") == cur.get("id")) or (cur.get("url") and s.get("url") == cur.get("url")):
+                                self.current_web_idx = i
+                                break
                     self._save_web_stations()
             return {"ok": True}
 
@@ -2629,12 +3136,98 @@ class IpdioMiniController:
         return f"{left_str.rjust(6)}{center}{right_str}".ljust(16)[:16]
 
     # ------------------------------------------
+    # KONTINUIERLICHER RADIOTEXT-TICKER (+++)
+    # ------------------------------------------
+    def _reset_ticker(self, ctx_key=None, text=""):
+        self._ticker_ctx = ctx_key
+        self._ticker_active = text
+        self._ticker_next = None
+        self._ticker_queue = []
+        self._ticker_pos = 0
+        self._ticker_pending_since = 0.0
+
+    def _is_ticker_placeholder(self, text):
+        return (not text) or ("Lade Radiotext..." in text) or ("Puffert Stream..." in text)
+
+    def _sync_ticker(self, ctx_key, target_text):
+        text = " ".join(str(target_text or "").split())
+        if ctx_key != self._ticker_ctx or not self._ticker_active:
+            self._reset_ticker(ctx_key, text)
+            return
+        if self._is_ticker_placeholder(self._ticker_active) and not self._is_ticker_placeholder(text):
+            self._reset_ticker(ctx_key, text)
+            return
+        last_known = (
+            self._ticker_queue[-1]
+            if self._ticker_queue
+            else (self._ticker_next if self._ticker_next is not None else self._ticker_active)
+        )
+        if text != last_known:
+            self._ticker_queue.append(text)
+            if len(self._ticker_queue) > 2:
+                self._ticker_queue = self._ticker_queue[-2:]
+            if self._ticker_pending_since == 0.0:
+                self._ticker_pending_since = time.monotonic()
+
+        # Anti-Lag: Bei gestauten Romanen nach max. 50s sauber auf den aktuellen Text springen
+        if self._ticker_queue and self._ticker_pending_since > 0.0:
+            if (time.monotonic() - self._ticker_pending_since) >= 50.0:
+                self._reset_ticker(ctx_key, self._ticker_queue[-1])
+
+    def _advance_ticker(self):
+        if not self._ticker_active:
+            return
+        if len(self._ticker_active) <= 16 and not self._ticker_queue and self._ticker_next is None:
+            self._ticker_pos = 0
+            return
+        sep = "  +++  "
+        head_len = len(self._ticker_active) + len(sep)
+        self._ticker_pos += 1
+        if self._ticker_pos >= head_len:
+            self._ticker_pos -= head_len
+            if self._ticker_next is not None:
+                self._ticker_active = self._ticker_next
+                self._ticker_next = None
+            elif self._ticker_queue:
+                self._ticker_active = self._ticker_queue.pop(0)
+            self._ticker_pending_since = time.monotonic() if self._ticker_queue else 0.0
+            if len(self._ticker_active) <= 16 and not self._ticker_queue and self._ticker_next is None:
+                self._ticker_pos = 0
+
+    def _render_ticker_line(self, ctx_key, target_text):
+        self._sync_ticker(ctx_key, target_text)
+        if not self._ticker_active:
+            return " " * 16
+        if len(self._ticker_active) <= 16 and not self._ticker_queue and self._ticker_next is None:
+            return self._ticker_active.ljust(16)[:16]
+        sep = "  +++  "
+        head = self._ticker_active + sep
+        if self._ticker_next is None and (len(head) - self._ticker_pos) < 16:
+            if self._ticker_queue:
+                self._ticker_next = self._ticker_queue.pop(0)
+                if not self._ticker_queue:
+                    self._ticker_pending_since = 0.0
+            else:
+                self._ticker_next = self._ticker_active
+        nxt = (
+            self._ticker_next
+            if self._ticker_next is not None
+            else (self._ticker_queue[0] if self._ticker_queue else self._ticker_active)
+        )
+        tail = nxt.ljust(16) if (len(nxt) <= 16 and not self._ticker_queue) else (nxt + sep)
+        tape = head + tail
+        while len(tape) < self._ticker_pos + 16:
+            tape += tail
+        return tape[self._ticker_pos : self._ticker_pos + 16]
+
+    # ------------------------------------------
     # LCD DARSTELLUNG (2x16)
     # ------------------------------------------
     def _render_lcd(self):
         if self._power_transition:
             return
         if not self.power_on:
+            self._ticker_ctx = None
             # Backlight bleibt im Standby immer 0% (aus)!
             # Nur wenn ein RTL-TCP Client verbunden ist, dezent ohne Backlight anzeigen.
             if self.rtl_tcp_client_ip:
@@ -2777,12 +3370,8 @@ class IpdioMiniController:
                 else:
                     parts = [p for p in (ws.get("codec") or (st.get("codec") if st else ""), f"{ws['bitrate']}k" if ws.get("bitrate") else "") if p]
                     ticker = " ".join(parts) if parts else "Webradio S/PDIF"
-                if len(ticker) <= 16:
-                    line2 = ticker.ljust(16)
-                else:
-                    padded = ticker + "  +++  "
-                    idx = self.dls_scroll_pos % len(padded)
-                    line2 = (padded[idx:] + padded[:idx])[:16]
+                ctx_key = ("webradio", st.get("url") if isinstance(st, dict) and st.get("url") else st_name)
+                line2 = self._render_ticker_line(ctx_key, ticker)
             self.lcd.write_line(line2, 1)
             return
 
@@ -2801,12 +3390,7 @@ class IpdioMiniController:
         if self.show_dab_time:
             line2 = (self.dab_time_str if self.dab_time_str else "DAB Zeit: --:-- ").ljust(16)[:16]
         else:
-            padded_dls = self.current_dls + "  +++  "
-            if len(padded_dls) <= 16:
-                line2 = padded_dls.ljust(16)
-            else:
-                idx = self.dls_scroll_pos % len(padded_dls)
-                line2 = (padded_dls[idx:] + padded_dls[:idx])[:16]
+            line2 = self._render_ticker_line(("dab", st_name), self.current_dls)
         self.lcd.write_line(line2, 1)
 
     def _status_poll_loop(self):
@@ -2842,6 +3426,8 @@ class IpdioMiniController:
                 if self.power_on and (now - self.last_scroll_time > 0.35):
                     self.last_scroll_time = now
                     self.dls_scroll_pos += 1
+                    if self.ui_mode == "normal" and not self.show_dab_time:
+                        self._advance_ticker()
 
                 self._render_lcd()
                 time.sleep(0.03)
@@ -2849,6 +3435,7 @@ class IpdioMiniController:
             logging.info("Beende dnt IPdio mini Bridge...")
         finally:
             self._stop_event.set()
+            self.ism_weather.shutdown()
             self.mpv.stop()
             self.lcd.clear()
             self.pwm_brightness.stop()
